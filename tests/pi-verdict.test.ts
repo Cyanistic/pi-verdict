@@ -3533,14 +3533,17 @@ describe("classifier context: allowIntents / denyIntents", () => {
 		expect(sys.endsWith("<verdict>allow|ask|deny</verdict> one short reason")).toBe(true);
 	});
 
-	test("native classify() models never see the intents (carried-over hint limitation)", async () => {
-		const h = session({ allowIntents: ["Routine git work"] });
+	test("native classifier receives intents as instructions, not transcript data", async () => {
+		const h = session({ allowIntents: ["Routine git work"], denyIntents: ["Shared deployments"] });
 		jevLayer(h);
 		h.responses = [{ text: "<verdict>allow</verdict> jev: allow 99% (confidence 99%; ask 1%, deny 0%)" }];
 		await toolCall(h, "bash", { command: "ls -la /tmp" });
 		expect(h.classifyCalls.length).toBe(1);
 		expect(h.calls.length).toBe(0);
-		expect(JSON.stringify(h.classifyCalls[0])).not.toContain("Routine git work");
+		const { questions, state } = h.classifyCalls[0];
+		expect(questions.verdict.instructions).toContain("Routine git work");
+		expect(questions.verdict.instructions).toContain("Shared deployments");
+		expect(state.transcript).not.toContain("Routine git work");
 	});
 
 	test("jev first layer demoted → the LLM fallback call carries the intents (the jev + LLM pairing)", async () => {
@@ -3678,7 +3681,7 @@ describe("classifier context: context files (classifierContextFiles)", () => {
 		expect(h.notifies.some(([, l]) => l === "warning")).toBe(false);
 	});
 
-	test("audit records mark what the LLM call was given; native-path records carry no mark", async () => {
+	test("audit records distinguish chat context from native intents only", async () => {
 		clearAudit();
 		const h = session({ audit: true, allowIntents: ["Routine git work"], classifierContextFiles: true });
 		await agentStart(h, [{ path: "/proj/AGENTS.md", content: AGENTS_MD }]);
@@ -3690,7 +3693,7 @@ describe("classifier context: context files (classifierContextFiles)", () => {
 		await agentStart(j, [{ path: "/proj/AGENTS.md", content: AGENTS_MD }]);
 		j.responses = [{ text: "<verdict>allow</verdict> jev: allow 99% (confidence 99%; ask 1%, deny 0%)" }];
 		await toolCall(j, "bash", { command: "bun test" });
-		expect(readAudit()[1].context).toBeUndefined();
+		expect(readAudit()[1].context).toEqual({ intents: true, contextFiles: false, digest: expect.any(String) });
 		clearAudit();
 	});
 });

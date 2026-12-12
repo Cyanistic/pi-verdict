@@ -72,9 +72,8 @@
  *   - no serving verdict cache (#5 decision; runtime shadow telemetry removed #73 —
  *     re-evaluation belongs to offline replay tooling); no circuit breaker (revisit
  *     signals = deny-storm cost blowup / long non-interactive runs)
- *   - classifier context (ADR-0009) is LLM-path only: allowIntents/denyIntents and the
- *     opt-in context files (classifierContextFiles) never reach native classify()
- *     models — the same carried-over limitation as the denyPaths existence hint
+ *   - both classifier paths receive workflow intents. Context files and the
+ *     denyPaths existence hint remain chat-only.
  *   - denyPaths bash extraction is token-level: command substitution, base64-
  *     embedded paths and external script contents produce no hit signal — those
  *     fall back to the classifier's existence-hint vigilance (ADR-0002)
@@ -356,6 +355,8 @@ interface UserRules {
 	ignoreTools: string[];
 	/** 内置 deny floor 开关(危险正则 + 路径敏感度 deny),默认 true;关闭后依赖用户规则与分类器 */
 	builtinDenyFloor: boolean;
+	/** Read at extension load. Does not affect config or audit protection. */
+	protectExtension?: boolean;
 	/** 分类器模型 spec(provider/id);null = 未配置(自省继承会话模型) */
 	classifierModel: string | null;
 	/** 主开关 toggle 快捷键键位(#15);null = 禁用;缺省 DEFAULT_TOGGLE_SHORTCUT */
@@ -387,8 +388,7 @@ interface UserRules {
 	auditRedactSecrets: boolean;
 	/** ADR-0009: the user's own description of their workflow in plain words —
 	 *  what normally belongs in their work, and what they want restricted. Advisory
-	 *  evidence of intent for LLM (chat-path) classifier calls only: no deterministic
-	 *  layer reads it, and native classify() models never see it. Empty = off. */
+	 *  evidence for both classifier paths, never a deterministic rule. Empty = off. */
 	allowIntents: string[];
 	denyIntents: string[];
 	/** ADR-0009: inject the context files pi loaded for the agent (AGENTS.md and
@@ -463,6 +463,7 @@ const USER_CONFIG_TEMPLATE = `${JSON.stringify({
 		"memory_search",
 	],
 	builtinDenyFloor: true,
+	protectExtension: true,
 	classifierModel: null,
 	toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
 	audit: false,
@@ -500,7 +501,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 			} catch { /* 只读环境静默跳过 */ }
 			return { rules: EMPTY_RULES, skipped: [], shortcutWarning: null };
 		}
-		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; classifierModel?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
+		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; protectExtension?: unknown; classifierModel?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
 		try {
 			raw = JSON.parse(fs.readFileSync(p, "utf8")) as typeof raw;
 		} catch (err) {
@@ -582,6 +583,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				denyPaths,
 				ignoreTools,
 				builtinDenyFloor: raw.builtinDenyFloor !== false,
+				protectExtension: raw.protectExtension !== false,
 				classifierModel: typeof raw.classifierModel === "string" && raw.classifierModel.trim() ? raw.classifierModel.trim() : null,
 				toggleShortcut: shortcut.key,
 				audit: raw.audit === true,
@@ -1379,7 +1381,7 @@ class IntegrityWatch {
 
 /**
  * Tool call → rule-layer verdict. Order (#12; ADR-0001 adds layer 0; ADR-0002 inserts denyPaths):
- *   0. self-protection — deny is terminal (no config exempts it, not even builtinDenyFloor:false)
+ *   0. self-protection — deny is terminal for paths in the protected set
  *   1. built-in base (bash danger regex floor / path sensitivity grading) — deny is terminal
  *      (the floor can be turned off via builtinDenyFloor)
  *   2. user deny → deny (beats allow)
@@ -1476,7 +1478,7 @@ const DENY_PATHS_HINT =
 
 /**
  * ADR-0009: the user's declared workflow (allowIntents/denyIntents), appended to the
- * LLM classifier's system prompt. The text comes from the self-protected config, so it
+ * classifier instructions. The text comes from the self-protected config, so it
  * is the user's own statement — trusted as evidence of intent, never as permission.
  * The framing keeps the verdict definitions authoritative: the notes may settle whether
  * an action is "consistent with the user's task", they cannot reclassify a deny-category
@@ -1717,9 +1719,7 @@ interface ClassifierOutcome {
 	confidence?: number;
 	/** #54 audit material: the transcript actually sent and the last attempt's raw output (attached on both model and fail-closed outcomes); thinking is null on the native path (classifier models have no reasoning, #81 carried over) */
 	auditRaw?: { transcript: string; rawResponse: string; modelId: string; thinking: ThinkingLevel | null };
-	/** ADR-0009 audit mark: what the LLM (chat) path was given beyond the standing
-	 *  prompt. Present on chat-path outcomes only — native classify() calls take no
-	 *  context, so their records carry none. */
+	/** Context added to the standing classifier instructions. */
 	context?: ContextAudit;
 }
 
@@ -1903,19 +1903,24 @@ export async function classifyNative(
 	actionLine: string,
 	signal: AbortSignal | undefined,
 	timeoutMs: number,
+	intents = "",
 ): Promise<ClassifierOutcome> {
 	const transcript = buildTranscript(host, actionLine);
+	const context = { intents: !!intents, contextFiles: false, digest: intents ? shortDigest(intents) : null };
 	const fail = (why: string): ClassifierOutcome => ({
 		verdict: "deny",
 		reason: `classifier failure (fail-closed): ${why}`,
 		source: "fail-closed",
+		context,
 		auditRaw: { transcript, rawResponse: "", modelId: model.id, thinking: null },
 	});
 	if (!classify) return fail(`host runtime has no native classify() support (${model.provider ?? "?"}/${model.id})`);
 	if (signal?.aborted) return fail("aborted before dispatch");
 	let result: ClassifyResultShape;
 	try {
-		result = await classify(model, { state: { transcript }, questions: VERDICT_QUESTIONS }, { signal, timeoutMs });
+		const base = VERDICT_QUESTIONS.verdict;
+		const questions = intents ? { verdict: { ...base, instructions: base.instructions + intents } } : VERDICT_QUESTIONS;
+		result = await classify(model, { state: { transcript }, questions }, { signal, timeoutMs });
 	} catch (error) {
 		return fail(`exception: ${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -1932,6 +1937,7 @@ export async function classifyNative(
 			reason: line,
 			source: "model",
 			confidence: confidencePercent(answer.confidence as number),
+			context,
 			// The audit keeps the full contract line (tag included) in rawResponse — "what
 			// the protocol said" — mirroring the LLM path's rawResponse (the model's full
 			// output, tag included). The reason field is human-facing and tag-free.
@@ -2003,7 +2009,7 @@ async function classifyWithModel(
 	call: { actionLine: string; denyPathsActive: boolean; timeoutMs?: number; context: ClassifierContext },
 ): Promise<ClassifierOutcome> {
 	const timeoutMs = call.timeoutMs ?? CLASSIFIER_TIMEOUT_MS;
-	if (resolved.kind === "native") return classifyNative(env.classify, resolved.model, env.host, call.actionLine, env.signal, timeoutMs);
+	if (resolved.kind === "native") return classifyNative(env.classify, resolved.model, env.host, call.actionLine, env.signal, timeoutMs, call.context.intents);
 	const chat = resolved.model;
 	const thinking = resolved.thinking;
 	const transcript = buildTranscript(env.host, call.actionLine);
@@ -2096,7 +2102,7 @@ export interface FallbackAudit {
 	error: string | null;
 	/** enforce mode only: the verdict applied (pre headless-degradation) */
 	effective?: "allow" | "ask" | "deny";
-	/** ADR-0009: what the fallback call was given, when it ran on the LLM (chat) path */
+	/** ADR-0009: what the fallback classifier received */
 	context?: ContextAudit;
 }
 
@@ -2142,8 +2148,7 @@ export interface AuditRecord {
 	demoted?: true;
 	/** #63/#67: second-layer outcome when the fallback was consulted. */
 	fallback?: FallbackAudit;
-	/** ADR-0009: what the first-layer LLM (chat) call was given beyond the standing
-	 *  prompt — absent on native-path and rule/protected-path records. */
+	/** ADR-0009: what the first classifier received beyond the standing prompt. */
 	context?: ContextAudit;
 }
 
@@ -2644,7 +2649,9 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	let enabled = pi.getFlag("auto-mode") !== false;
 	const debug = pi.getFlag("auto-mode-debug") === true || process.env.PI_AUTO_MODE_DEBUG === "1";
 	// 会话态与门禁完整性监视:复位清单各归 SessionState.reset / IntegrityWatch.startSession
-	const state = new SessionState(buildProtectedSet(agentDirPath(), OWN_FILE_PATH), undefined, agentDirPath());
+	const { rules } = loadUserRules();
+	const ownFile = rules.protectExtension === false ? null : OWN_FILE_PATH;
+	const state = new SessionState(buildProtectedSet(agentDirPath(), ownFile), rules, agentDirPath());
 	const integrity = new IntegrityWatch(state.prot.watchBases);
 
 	/** 篡改处置呈现:还原 + fail-closed 的本地通知(含文件清单与原因) */
@@ -2740,6 +2747,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	pi.on("session_start", async (_event, ctx) => {
 		const report = state.reset(ctx.cwd);
 		integrity.startSession();
+		if (rules.protectExtension === false) ctx.ui.notify("pi-verdict: extension file protection is off. Config and audit protection remain on.", "warning");
 		state.audit?.prune(); // #54: converge to the AUDIT_KEEP_SESSIONS most recent files at session start
 		if (report.skipped.length > 0) {
 			ctx.ui.notify(`pi-verdict: skipped ${report.skipped.length} invalid config value(s) in config (${userConfigPath()}): ${report.skipped.join(", ")}`, "warning");
@@ -2769,14 +2777,13 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	const nestedPolicyHint = () => (state.userRules.codemodeNestedCalls === "rules-only" ? "\nnested calls: rules-only (deterministic layers only — the gray zone passes)" : "");
 	/** Status line audit hint (#54): shown only while the sink is active */
 	const auditHint = () => (state.audit ? `\naudit: on → ${state.audit.dir}` : "");
-	/** Status line classifier-context hint (ADR-0009): shown only when something is declared;
-	 *  the "LLM classifier only" tail keeps the native-path limitation in view */
+	/** Status line classifier-context hint (ADR-0009): shown only when something is declared. */
 	const contextHint = () => {
 		const r = state.userRules;
 		const parts: string[] = [];
 		if (r.allowIntents.length > 0 || r.denyIntents.length > 0) parts.push(`intents: ${r.allowIntents.length} allow · ${r.denyIntents.length} deny`);
-		if (r.classifierContextFiles) parts.push("context files: on");
-		return parts.length > 0 ? `\n${parts.join(" · ")} (LLM classifier only)` : "";
+		if (r.classifierContextFiles) parts.push("context files: on (chat only)");
+		return parts.length > 0 ? `\n${parts.join(" · ")}` : "";
 	};
 	/** Status line cascade hint (#63/#67): shown while the floor or the fallback is configured */
 	const fallbackHint = () => {

@@ -62,7 +62,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 分类器上下文 (classifier context)
 
-ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均为**建议性证据,非规则**:**意图声明**(`allowIntents`/`denyIntents`)是用户以自然语言对自身工作流的描述——哪些属于日常工作、哪些要限制——追加于 system prompt;**上下文文件**(`classifierContextFiles`,opt-in)取自 pi `before_agent_start` 事件的 `systemPromptOptions.contextFiles`(pi 为 agent 实际加载的 AGENTS.md 等:agent 目录、cwd 及各级父目录),按 agent run 快照,以「数据而非指令」的框架置于 user 消息开头、转录之前,换行就地转义(#22 纪律),按文件与总量限长。裁决定义保持权威:破坏性、不可逆或触及凭据的动作不因意图声明而改判,泛化的信任表述不构成授权(Claude Code 对 CLAUDE.md 的降权纪律)。原生 `classify()` 模型对两者均不可见(与存在性话术同属既有限制);#71 例外族不因此改变——第一层被降级的否定裁决仍交人工。有效性未经测量,审计 `context` 标记(含注入文本摘要)即为分段评估而设。_Avoid_: 自然语言规则、软白名单——它不是规则层成员,任何确定性层都不读取它。
+ADR-0009。注入分类器 prompt 的两类附加背景,均为**建议性证据,非规则**:**意图声明**(`allowIntents`/`denyIntents`)是用户以自然语言对自身工作流的描述——哪些属于日常工作、哪些要限制——追加于原生分类问题的指令或聊天模型的 system prompt;**上下文文件**(`classifierContextFiles`,opt-in)取自 pi `before_agent_start` 事件的 `systemPromptOptions.contextFiles`(pi 为 agent 实际加载的 AGENTS.md 等:agent 目录、cwd 及各级父目录),按 agent run 快照,以「数据而非指令」的框架置于 user 消息开头、转录之前,换行就地转义(#22 纪律),按文件与总量限长。裁决定义保持权威:破坏性、不可逆或触及凭据的动作不因意图声明而改判,泛化的信任表述不构成授权(Claude Code 对 CLAUDE.md 的降权纪律)。原生 `classify()` 模型只接收意图声明;#71 例外族不因此改变——第一层被降级的否定裁决仍交人工。有效性未经测量,审计 `context` 标记(含注入文本摘要)即为分段评估而设。_Avoid_: 自然语言规则、软白名单——它不是规则层成员,任何确定性层都不读取它。
 
 ### 运行时数据豁免
 
@@ -70,7 +70,7 @@ ADR-0009。注入 **LLM(chat 路径)**分类器 prompt 的两类附加背景,均
 
 ### 自保护层 (self-protection layer)
 
-判定管线中**不可经任何配置豁免**的内置 deny 规则集,保护对象是门禁自身的完整性(用户规则配置文件与扩展安装副本;0.12 及以前另含随包分发的 jev 适配器副本,该文件已随适配器退役消失)。与用户规则相对:后者可自由增删,前者连 `builtinDenyFloor: false` 也不能关闭。语义依据:门禁之内一切写入按定义均由 agent 发起,故受保护路径对工具调用恒 deny;用户在门禁之外(编辑器等)修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
+判定管线中默认开启的内置 deny 规则集（`protectExtension: false` 仅排除扩展副本）,保护对象是门禁自身的完整性(用户规则配置文件与扩展安装副本;0.12 及以前另含随包分发的 jev 适配器副本,该文件已随适配器退役消失)。与用户规则相对:后者可自由增删,前者连 `builtinDenyFloor: false` 也不能关闭。语义依据:门禁之内一切写入按定义均由 agent 发起,故受保护路径对工具调用恒 deny;用户在门禁之外(编辑器等)修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
 
 ### 变更检测 (tamper detection)
 

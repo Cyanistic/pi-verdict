@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [Unreleased]
+
+### Changed
+
+- Include workflow intents in native classifier instructions and audit their presence.
+- Allow trusted developers to opt out of extension file protection with `protectExtension: false` at startup. Config and audit paths remain protected.
+
 ## [0.17.0] - 2026-12-03
 
 ### Added
