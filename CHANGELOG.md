@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ## [Unreleased]
 
+### Added
+
+- Configure chat classifier output limits with `classifierMaxTokens` and `classifierRetryMaxTokens`.
+
 ### Changed
 
 - Include workflow intents in native classifier instructions and audit their presence.
