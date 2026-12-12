@@ -361,6 +361,8 @@ interface UserRules {
 	classifierModel: string | null;
 	classifierMaxTokens?: number;
 	classifierRetryMaxTokens?: number;
+	classifierTimeoutMs?: number;
+	classifierFallbackTimeoutMs?: number;
 	/** 主开关 toggle 快捷键键位(#15);null = 禁用;缺省 DEFAULT_TOGGLE_SHORTCUT */
 	toggleShortcut: string | null;
 	/** Opt-in gray-zone adjudication audit (#54): per-session JSONL under <agentDir>/verdicts/ */
@@ -401,6 +403,9 @@ interface UserRules {
 
 const DEFAULT_CLASSIFIER_MAX_TOKENS = 512;
 const DEFAULT_CLASSIFIER_RETRY_MAX_TOKENS = 1024;
+const DEFAULT_CLASSIFIER_TIMEOUT_MS = 25_000;
+const DEFAULT_FALLBACK_TIMEOUT_MS = 15_000;
+const MAX_TIMER_MS = 2_147_483_647; // Larger delays overflow Node's signed 32-bit timers.
 
 const EMPTY_RULES: UserRules = { allow: [], deny: [], denyPaths: [], ignoreTools: [], builtinDenyFloor: true, classifierModel: null, toggleShortcut: DEFAULT_TOGGLE_SHORTCUT, audit: false, notifyAllows: false, classifierMinConfidence: null, classifierFallbackModel: null, classifierFallbackMode: "enforce", codemodeNestedCalls: "gate", auditRedactSecrets: true, allowIntents: [], denyIntents: [], classifierContextFiles: false };
 
@@ -472,6 +477,8 @@ const USER_CONFIG_TEMPLATE = `${JSON.stringify({
 	classifierModel: null,
 	classifierMaxTokens: DEFAULT_CLASSIFIER_MAX_TOKENS,
 	classifierRetryMaxTokens: DEFAULT_CLASSIFIER_RETRY_MAX_TOKENS,
+	classifierTimeoutMs: DEFAULT_CLASSIFIER_TIMEOUT_MS,
+	classifierFallbackTimeoutMs: DEFAULT_FALLBACK_TIMEOUT_MS,
 	toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
 	audit: false,
 	auditRedactSecrets: true,
@@ -508,7 +515,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 			} catch { /* 只读环境静默跳过 */ }
 			return { rules: EMPTY_RULES, skipped: [], shortcutWarning: null };
 		}
-		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; protectExtension?: unknown; classifierModel?: unknown; classifierMaxTokens?: unknown; classifierRetryMaxTokens?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
+		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; protectExtension?: unknown; classifierModel?: unknown; classifierMaxTokens?: unknown; classifierRetryMaxTokens?: unknown; classifierTimeoutMs?: unknown; classifierFallbackTimeoutMs?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
 		try {
 			raw = JSON.parse(fs.readFileSync(p, "utf8")) as typeof raw;
 		} catch (err) {
@@ -548,11 +555,14 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 		const shortcut = resolveToggleShortcut(raw.toggleShortcut);
 		// #63/#67: confidence-floor keys — invalid values skip into the one-shot warning channel
 		if (raw.classifierFallbackConfidence !== undefined) skipped.push("classifierFallbackConfidence: renamed to classifierMinConfidence (0.11.0) — key ignored");
-		const tokenLimit = (key: "classifierMaxTokens" | "classifierRetryMaxTokens"): number | undefined => {
+		const positiveLimit = (
+			key: "classifierMaxTokens" | "classifierRetryMaxTokens" | "classifierTimeoutMs" | "classifierFallbackTimeoutMs",
+			max = Number.MAX_SAFE_INTEGER,
+		): number | undefined => {
 			const value = raw[key];
 			if (value === undefined) return undefined;
-			if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
-			skipped.push(`${key}: expected a positive integer`);
+			if (typeof value === "number" && Number.isInteger(value) && value > 0 && value <= max) return value;
+			skipped.push(`${key}: expected an integer between 1 and ${max}`);
 			return undefined;
 		};
 		const minConfRaw = raw.classifierMinConfidence;
@@ -598,8 +608,10 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				ignoreTools,
 				builtinDenyFloor: raw.builtinDenyFloor !== false,
 				protectExtension: raw.protectExtension !== false,
-				classifierMaxTokens: tokenLimit("classifierMaxTokens"),
-				classifierRetryMaxTokens: tokenLimit("classifierRetryMaxTokens"),
+				classifierMaxTokens: positiveLimit("classifierMaxTokens"),
+				classifierRetryMaxTokens: positiveLimit("classifierRetryMaxTokens"),
+				classifierTimeoutMs: positiveLimit("classifierTimeoutMs", MAX_TIMER_MS),
+				classifierFallbackTimeoutMs: positiveLimit("classifierFallbackTimeoutMs", MAX_TIMER_MS),
 				classifierModel: typeof raw.classifierModel === "string" && raw.classifierModel.trim() ? raw.classifierModel.trim() : null,
 				toggleShortcut: shortcut.key,
 				audit: raw.audit === true,
@@ -1748,8 +1760,10 @@ export interface ContextAudit {
 	digest: string | null;
 }
 
-const CLASSIFIER_TIMEOUT_MS = 25_000; // 本网关 CC 分类器分布 p90=19.8s(15s 会误杀 ~15%),research/cache-sim 数据
-const FALLBACK_TIMEOUT_MS = 15_000; // #63: second-layer per-attempt budget — matches the first layer's per-attempt discipline (the two-tier retry can spend it twice)
+function attemptSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const deadline = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
 
 const APIS_WITHOUT_TEMPERATURE = new Set<string>([
 	"openai-codex-responses",
@@ -1840,13 +1854,11 @@ async function callClassifierOnce(
 	maxTokens: number,
 	thinking: ThinkingLevel = "off",
 	systemPrompt: string = CLASSIFIER_SYSTEM,
-	timeoutMs: number = CLASSIFIER_TIMEOUT_MS,
+	timeoutMs: number = DEFAULT_CLASSIFIER_TIMEOUT_MS,
 ): Promise<{ ok: true; text: string; stopReason: string; errorMessage?: string } | { ok: false; error: string }> {
 	const fire = async (
 		withTemperature: boolean,
 	): Promise<{ ok: true; text: string; stopReason: string; errorMessage?: string } | { ok: false; error: string }> => {
-		const signals = [AbortSignal.timeout(timeoutMs)];
-		if (signal) signals.push(signal);
 		try {
 			const response = await complete(
 				model,
@@ -1855,7 +1867,7 @@ async function callClassifierOnce(
 					messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
 				},
 				{
-					signal: AbortSignal.any(signals),
+					signal: attemptSignal(signal, timeoutMs),
 					maxTokens,
 					...(withTemperature ? { temperature: 0 } : {}),
 					// Thinking params go out in both hosts' native dialects (#35):
@@ -1935,7 +1947,7 @@ export async function classifyNative(
 	try {
 		const base = VERDICT_QUESTIONS.verdict;
 		const questions = intents ? { verdict: { ...base, instructions: base.instructions + intents } } : VERDICT_QUESTIONS;
-		result = await classify(model, { state: { transcript }, questions }, { signal, timeoutMs });
+		result = await classify(model, { state: { transcript }, questions }, { signal: attemptSignal(signal, timeoutMs), timeoutMs });
 	} catch (error) {
 		return fail(`exception: ${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -2023,7 +2035,7 @@ async function classifyWithModel(
 	resolved: ResolvedLayer,
 	call: { actionLine: string; denyPathsActive: boolean; timeoutMs?: number; context: ClassifierContext; rules: UserRules },
 ): Promise<ClassifierOutcome> {
-	const timeoutMs = call.timeoutMs ?? CLASSIFIER_TIMEOUT_MS;
+	const timeoutMs = call.timeoutMs ?? call.rules.classifierTimeoutMs ?? DEFAULT_CLASSIFIER_TIMEOUT_MS;
 	if (resolved.kind === "native") return classifyNative(env.classify, resolved.model, env.host, call.actionLine, env.signal, timeoutMs, call.context.intents);
 	const chat = resolved.model;
 	const thinking = resolved.thinking;
@@ -2491,7 +2503,7 @@ async function runConfidenceCascade(
 	};
 	const resolved = getFb();
 	if (!resolved) return failed(rules.classifierFallbackModel, "fallback model unresolvable (not found or no configured auth)");
-	const outcome = await classifyWithModel(env, resolved, { rules, actionLine, denyPathsActive, timeoutMs: FALLBACK_TIMEOUT_MS, context: state.classifierContext() });
+	const outcome = await classifyWithModel(env, resolved, { rules, actionLine, denyPathsActive, timeoutMs: rules.classifierFallbackTimeoutMs ?? DEFAULT_FALLBACK_TIMEOUT_MS, context: state.classifierContext() });
 	if (outcome.source !== "model") return failed(resolved.model.id, outcome.reason, outcome.context);
 	state.fallback.note(first?.verdict ?? null, outcome.verdict);
 	const fb: FallbackAudit = { ...base, model: resolved.model.id, verdict: outcome.verdict, reason: outcome.reason, durationMs: Date.now() - start, error: null, ...(outcome.context ? { context: outcome.context } : {}) };

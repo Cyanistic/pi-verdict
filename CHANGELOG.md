@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ### Added
 
+- Set independent per-attempt timeouts with `classifierTimeoutMs` and `classifierFallbackTimeoutMs`.
 - Configure chat classifier output limits with `classifierMaxTokens` and `classifierRetryMaxTokens`.
 
 ### Changed
