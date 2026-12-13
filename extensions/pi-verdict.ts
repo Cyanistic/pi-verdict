@@ -6,14 +6,9 @@
  * inverted: pi defaults to allowing → this extension intercepts.
  *
  * Pipeline (tool_call hook):
- *   0. Self-protection layer (ADR-0001, cannot be exempted by any config): write/edit/bash
- *      touching the gate's own files (pi-verdict.json + the installed extension
- *      copy) → hard deny, reads pass; builtinDenyFloor:false cannot turn it off,
- *      user allow cannot override it. Tamper-detection backstop: watched files are
- *      re-verified before every verdict; if bypassed and modified → differential
- *      handling: extension copy changed / no UI → auto-restore + fail-closed for
- *      the session; config changed + UI → confirm dialog (keep = rebuild baseline,
- *      restore = rollback + fail-closed).
+ *   0. Self-protection (ADR-0001): config edits require human approval.
+ *      Audit logs are readable but write-protected. Only installed extension
+ *      files are watched and restored on unexpected changes.
  *   1. Rule layer (built-in deny floor + user declarations):
  *      - built-in floor: bash danger regexes + path sensitivity S0-S5 → hard deny
  *        (on by default; builtinDenyFloor:false turns the whole floor off, at your
@@ -63,8 +58,7 @@
  *                                   classifierModel, toggleShortcut }
  *                                   match target: bash = full command string /
  *                                   file tools = absolute path; new session applies;
- *                                   protected by the self-protection layer (the
- *                                   agent cannot edit it, only the user by hand)
+ *                                   edit/write requires interactive confirmation
  *
  * Known prototype simplifications (see README "Status & limitations"):
  *   - no built-in bash allowlist; danger detection is regex floor (no AST parsing)
@@ -1029,10 +1023,8 @@ function hitDenyPaths(toolName: string, input: Record<string, unknown>, cwd: str
 //   - 本扩展的安装副本(pi under <agentDir>/extensions/, omp under
 //     plugins/node_modules/<pkg>/ in its config root — install forms listed
 //     with resolveAgentDir; dev checkouts are not in scope)
-// 语义:门禁内一切写入按定义均由 agent 发起 → 恒 deny(reason 指引手工编辑);
-// 读放行(读门禁文件无害);用户经编辑器的修改不经门禁,不受影响。
-// bash 侧:命令串正则覆盖字面量/~/\$HOME/\$PI_CODING_AGENT_DIR 变体,可被混淆
-// 绕过(诚实声明,ADR-0001)——由扩展主体的变更检测兜底。
+// Config changes are authorized before execution, never rolled back afterward.
+// Shell matching is best effort, not a sandbox. Only extension files are watched.
 // ============================================================================
 
 interface ProtectedSet {
@@ -1040,8 +1032,8 @@ interface ProtectedSet {
 	exact: string[];
 	/** 受保护目录前缀(npm 包安装形态:整个包目录) */
 	prefixes: string[];
-	/** 读拒绝前缀(#54):verdicts 审计目录——记录含不可信原始输出,禁回流 agent context */
-	readPrefixes: string[];
+	/** Only the actual config file qualifies for interactive edits. */
+	configPath: string;
 	/** Subagent-artifacts write-exemption tree (ADR-0008): <agentDir>/sessions — headless write/edit to its subagent-artifacts subtree passes deterministically */
 	runtimeWritePrefixes: string[];
 	/** bash/powershell 命令串危险特征(子串匹配,可绕——变更检测兜底) */
@@ -1050,7 +1042,7 @@ interface ProtectedSet {
 	watchBases: Array<{ file: string; kind: WatchKind }>;
 }
 
-type WatchKind = "config" | "extension";
+type WatchKind = "extension";
 
 function escapeRegExp(s: string): string {
 	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1068,8 +1060,8 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	const exact = new Set<string>();
 	const prefixes = new Set<string>();
 	const configPath = path.join(agentDir, "config", "pi-verdict.json");
-	const watchBases: Array<{ file: string; kind: WatchKind }> = [{ file: configPath, kind: "config" }];
-	for (const f of baseForms(configPath)) exact.add(f);
+	const watchBases: ProtectedSet["watchBases"] = [];
+	for (const f of rebuiltForms(configPath)) exact.add(f);
 
 	// 安装副本目标:单文件形态 → 文件本体(exact);npm 目录形态 → 包根目录(prefix)。
 	// extRoot 与 ownFile 各取词法/realpath 双形交叉判定,集合同样双形收录——
@@ -1202,11 +1194,7 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 		bashPatterns.push(new RegExp(`(?:${[...alts].join("|")})`));
 	}
 
-	// #54 verdicts dir: gate-owned audit storage. Writes ride the normal prefixes;
-	// reads are denied separately — records carry raw model output (including
-	// fail-closed failures) that must not flow back into agent context. Deliberately
-	// NOT added to watchBases: the log legitimately grows every adjudication, so a
-	// snapshot diff would false-positive as tampering.
+	// Audit logs are ordinary read targets, but writes remain protected.
 	const verdictsForms = baseForms(path.join(agentDir, "verdicts"));
 	for (const f of verdictsForms) prefixes.add(f);
 	const home = os.homedir();
@@ -1231,7 +1219,7 @@ export function buildProtectedSet(agentDir: string, ownFile: string | null): Pro
 	// miss the firmlink real form and silently void the exemption).
 	const runtimeWritePrefixes = rebuiltForms(path.join(agentDir, "sessions"));
 
-	return { exact: [...exact], prefixes: [...prefixes], readPrefixes: verdictsForms, runtimeWritePrefixes, bashPatterns, watchBases };
+	return { exact: [...exact], prefixes: [...prefixes], configPath, runtimeWritePrefixes, bashPatterns, watchBases };
 }
 
 /** Does the resolved write path hit the protected set (realpath guards against
@@ -1243,23 +1231,6 @@ export function isProtectedWritePath(rawPath: string, cwd: string, prot: Protect
 		if (prot.exact.includes(c)) return true;
 		for (const p of prot.prefixes) {
 			if (c === p || c.startsWith(p + path.sep)) return true;
-		}
-	}
-	return false;
-}
-
-/** Read-deny for the verdicts dir (#54): audit records contain raw fail-closed
- *  model output — untrusted text that must not flow back into agent context.
- *  Unlike write protection (prefixes) this is read semantics, hence a separate set.
- *  Scope tools (subtree=true) compare bidirectionally (#48 discipline, audit
- *  run-1): a search rooted ABOVE the verdicts dir reads its records too. */
-export function isProtectedReadPath(rawPath: string | undefined, cwd: string, prot: ProtectedSet, subtree = false): boolean {
-	if (prot.readPrefixes.length === 0) return false;
-	const target = rawPath ?? cwd; // #48: absent path → cwd is the effective target
-	for (const c of rebuiltForms(path.resolve(cwd, expandHome(target)))) {
-		for (const p of prot.readPrefixes) {
-			if (c === p || c.startsWith(p + path.sep)) return true;
-			if (subtree && pathStartsWith(p, c)) return true;
 		}
 	}
 	return false;
@@ -1279,28 +1250,35 @@ export function isSubagentArtifactWrite(rawPath: string, cwd: string, prot: Prot
 	return forms.every((f) => inTree(f) && SUBAGENT_ARTIFACTS_SEG.test(f));
 }
 
-/** 自保护层裁决(第 0 层,先于一切):触碰门禁自身文件 → 不可豁免的 deny;其余 null 交后续层 */
+/** Layer zero: user rules cannot waive config approval or protected writes. */
 function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd: string, prot: ProtectedSet): RuleResult | null {
 	switch (toolName) {
 		case "write":
-		case "edit":
-			if (isProtectedWritePath(String(input.path ?? ""), cwd, prot)) {
-				return { verdict: "deny", reason: `self-protection layer (ADR-0001): ${input.path} is part of the permission gate itself; agent-side modification is denied — edit it manually outside pi if intended` };
+		case "edit": {
+			const target = String(input.path ?? "");
+			// Only the direct config path qualifies. Reject aliases and redirected files.
+			if (path.resolve(cwd, expandHome(target)) === prot.configPath) {
+				const parents = rebuiltForms(path.dirname(prot.configPath));
+				const direct = rebuiltForms(prot.configPath).every(f =>
+					prot.exact.includes(f) && parents.includes(path.dirname(f)) &&
+					path.basename(f) === "pi-verdict.json" && !prot.prefixes.some(p => pathStartsWith(f, p)));
+				if (direct) return { verdict: "ask", reason: "Change Pi Verdict permissions? Changes apply to new sessions.", detail: prot.configPath };
+			}
+			if (isProtectedWritePath(target, cwd, prot)) {
+				return { verdict: "deny", reason: "self-protection: protected file. For config changes use edit or write on the config path directly." };
 			}
 			return null;
+		}
 		case "read":
 		case "grep":
 		case "find":
 		case "ls":
-			if (isProtectedReadPath(typeof input.path === "string" ? input.path : undefined, cwd, prot, isScopeTool(toolName))) {
-				return { verdict: "deny", reason: `self-protection layer (#54): ${typeof input.path === "string" ? input.path : cwd} holds the gate's verdict audit records — agent reads are denied (untrusted raw model output inside); view them outside pi` };
-			}
-			return null;
+			return null; // Apply ordinary read rules, including denyPaths.
 		case "bash":
 		case "powershell": {
 			const cmd = String(input.command ?? "");
 			if (prot.bashPatterns.some((re) => re.test(cmd))) {
-				return { verdict: "deny", reason: `self-protection layer (ADR-0001): command touches the permission gate's own files — user-editable only` };
+				return { verdict: "deny", reason: "self-protection: shell command touches protected files. Use file tools for audit reads or config edits." };
 			}
 			return null;
 		}
@@ -1312,7 +1290,7 @@ function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd:
 			// string in any field blocks; there is no allow-grade counterpart.
 			for (const v of Object.values(input)) {
 				if (typeof v !== "string") continue;
-				if (isProtectedReadPath(v, cwd, prot) || isProtectedWritePath(v, cwd, prot)) {
+				if (isProtectedWritePath(v, cwd, prot)) {
 					return { verdict: "deny", reason: `self-protection layer (#54/ADR-0001): ${v} names a gate-protected path (verdict audit records / the gate's own files) — agent-side access is denied regardless of tool kind` };
 				}
 			}
@@ -1321,9 +1299,6 @@ function selfProtectCheck(toolName: string, input: Record<string, unknown>, cwd:
 	}
 }
 
-/** 变更检测双选文案(ADR-0001:选项即动作,消除 Yes/No 映射歧义;按钮惯例用动词原形) */
-const CONFIG_ACCEPT_CHOICE = "Accept the new version — re-baseline and continue (applies to new sessions as usual)";
-const CONFIG_DECLINE_CHOICE = "Decline — restore the session baseline (revert + fail-closed for the rest of this session)";
 
 /** 变更检测基线快照(ADR-0001 一期):全文读入内存;不存在/不可读 → content=null */
 function takeSnapshots(bases: Array<{ file: string; kind: WatchKind }>): Array<{ file: string; kind: WatchKind; content: Buffer | null }> {
@@ -1345,11 +1320,7 @@ function takeSnapshots(bases: Array<{ file: string; kind: WatchKind }>): Array<{
 	return out;
 }
 
-/**
- * 变更检测(ADR-0001 一期)的会话实例:基线快照 + 篡改旗标。处置差分(config-only
- * 且有 UI → select 双选)由扩展 handler 编排——本类零 UI;restoreAndFailClose 只做
- * 还原与置位,通知由调用方按返回的文件清单/原因拼装。
- */
+/** Only installed extension files have a session baseline. */
 class IntegrityWatch {
 	private snapshots: Array<{ file: string; kind: WatchKind; content: Buffer | null }>;
 	private _tampered = false;
@@ -1362,7 +1333,7 @@ class IntegrityWatch {
 		return this._tampered;
 	}
 
-	/** 复核受保护文件,返回变化清单(不处置——处置按 kind 差分,ADR-0001 定稿 D) */
+	/** Compare installed extension files against the session snapshot. */
 	detect(): Array<{ file: string; kind: WatchKind }> {
 		const hit: Array<{ file: string; kind: WatchKind }> = [];
 		for (const s of this.snapshots) {
@@ -1378,19 +1349,13 @@ class IntegrityWatch {
 		return hit;
 	}
 
-	/** 重建基线(Accept 路径与 session_start 共用;不动篡改旗标) */
-	rebaseline(): void {
-		this.snapshots = takeSnapshots(this.watchBases);
-	}
-
-	/** 会话重置:重建基线 + 清篡改旗标 */
 	startSession(): void {
-		this.rebaseline();
+		this.snapshots = takeSnapshots(this.watchBases);
 		this._tampered = false;
 	}
 
 	/** 从快照回写变化文件(扩展进程自身执行,不经门禁)+ fail-closed 置位 */
-	restoreAndFailClose(changed: Array<{ file: string }>, cause: string): { reason: string; files: string } {
+	restoreAndFailClose(changed: Array<{ file: string }>): { reason: string; files: string } {
 		for (const c of changed) {
 			const s = this.snapshots.find((x) => x.file === c.file);
 			if (s && s.content !== null) {
@@ -1403,13 +1368,13 @@ class IntegrityWatch {
 		}
 		this._tampered = true;
 		const files = [...new Set(changed.map((c) => c.file))].join(", ");
-		return { reason: `[auto-mode] self-protection: tamper detected${cause ? ` (${cause})` : ""} and restored (${files}); fail-closed until restart`, files };
+		return { reason: `[auto-mode] self-protection: tamper detected and restored (${files}); fail-closed until restart`, files };
 	}
 }
 
 /**
  * Tool call → rule-layer verdict. Order (#12; ADR-0001 adds layer 0; ADR-0002 inserts denyPaths):
- *   0. self-protection — deny is terminal for paths in the protected set
+ *   0. self-protection: terminal config ask or protected write denial
  *   1. built-in base (bash danger regex floor / path sensitivity grading) — deny is terminal
  *      (the floor can be turned off via builtinDenyFloor)
  *   2. user deny → deny (beats allow)
@@ -2685,9 +2650,9 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	const integrity = new IntegrityWatch(state.prot.watchBases);
 
 	/** 篡改处置呈现:还原 + fail-closed 的本地通知(含文件清单与原因) */
-	function presentTamper(changed: Array<{ file: string; kind: WatchKind }>, ctx: ExtensionContext, cause: string): { block: true; reason: string } {
-		const r = integrity.restoreAndFailClose(changed, cause);
-		ctx.ui.notify(`🛡️ pi-verdict TAMPER DETECTED${cause ? ` (${cause})` : ""}: ${r.files} modified bypassing the gate; restored from session snapshot where possible. Fail-closed for the rest of this session — review the file(s) and restart the session.`, "warning");
+	function presentTamper(changed: Array<{ file: string; kind: WatchKind }>, ctx: ExtensionContext): { block: true; reason: string } {
+		const r = integrity.restoreAndFailClose(changed);
+		ctx.ui.notify(`🛡️ pi-verdict TAMPER DETECTED: ${r.files} modified bypassing the gate; restored from session snapshot where possible. Fail-closed for the rest of this session — review the file(s) and restart the session.`, "warning");
 		return { block: true, reason: blockedReason("tamper", r.reason) };
 	}
 
@@ -3026,30 +2991,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			return { block: true, reason: blockedReason("tamper", "self-protection: fail-closed until session restart (protected file was tampered with)") };
 		}
 		const changed = integrity.detect();
-		if (changed.length > 0) {
-			// 差分处置(ADR-0001 定稿 D):仅 config 变化且有 UI → select 双选(选项即动作);
-			// 扩展副本被改 / 无 UI → 一律还原 + fail-closed。
-			// 用户合法的会话中手工编辑经「保留」一次确认即重建基线、会话照常
-		// (新配置照旧下一会话生效);无条件自动还原会把长驻会话变成
-		// 「用户永远无法修改配置」,与「仅用户可改」的设计初衷相悖。
-			if (ctx.hasUI && changed.every((c) => c.kind === "config")) {
-				// select 双选:选项文案即按钮(避免 confirm 固定 Yes/No 的映射歧义);
-				// 关闭对话框(Esc → undefined)无人背书,取安全侧同 Decline
-				const choice = await ctx.ui.select(
-					"🛡️ pi-verdict: PROTECTED CONFIG CHANGED",
-					[CONFIG_ACCEPT_CHOICE, CONFIG_DECLINE_CHOICE],
-				);
-				if (choice === CONFIG_ACCEPT_CHOICE) {
-					integrity.rebaseline(); // 重建基线
-					ctx.ui.notify("pi-verdict: config change accepted — new baseline taken; applies to new sessions as usual", "info");
-				} else {
-					return presentTamper(changed, ctx, choice === undefined ? "config dialog dismissed" : "config change declined by user");
-				}
-			} else {
-				return presentTamper(changed, ctx, "");
-			}
-		}
-
+		if (changed.length > 0) return presentTamper(changed, ctx);
 		// 判定管线(零 UI)→ 呈现(source 模板)
 		const verdict = await adjudicate(state, { toolName: event.toolName, input, toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId }, {
 			cwd: ctx.cwd,
@@ -3075,7 +3017,11 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		// (without the answer) and the error propagates unchanged. `undefined` = allowed.
 		let presented: { block: true; reason: string } | undefined;
 		try {
-			presented = await presentVerdict(verdict, action, ctx);
+			// Unlike the truncated action line, show all requested replacements or file contents.
+			const preview = verdict.source === "protected-path" && verdict.detail === state.prot.configPath
+				? `${event.toolName} ${JSON.stringify(input, null, 2)}`
+				: action;
+			presented = await presentVerdict(verdict, preview, ctx);
 		} catch (err) {
 			if (verdict.pendingAudit) state.audit?.append(verdict.pendingAudit);
 			throw err;

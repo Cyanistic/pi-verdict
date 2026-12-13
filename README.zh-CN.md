@@ -12,7 +12,7 @@
 - 内置危险规则与你的 allow/deny 规则以零延迟先行裁决明确情形
 - 其余交给携带会话上下文的模型分类器
 - 任何不确定或失败一律 fail-closed，绝不静默放行
-- 自保护：门禁守护自身，防窥探与篡改
+- 修改配置需要你确认。代理可以查看审计记录，但不能改写。
 
 ## 问题
 
@@ -32,7 +32,7 @@ pi-verdict 补上这道缺失的门禁，由模型基于上下文和你的意图
 - **是判断，不是证明**——分类器的 `allow` 是有依据的判断；floor 的存在正因 allow 仅是判断。
 - **最小化可信输入**——transcript 不含工具结果(#22)，分类器零路径明文(ADR-0002)。
 - **规范化身份**——词法 + realpath 双形匹配；「看起来在项目内」的路径不因此被信任(#20/#21)。
-- **门禁默认保护自身**。配置和审计记录始终受保护。
+- **门禁默认保护自身**。只有扩展安装文件会自动还原。
 - **是权限门禁，不是沙箱**——请在上面叠加 OS 级隔离；本门禁不替代它。
 
 完整表述见 [docs/security-principles.md](docs/security-principles.md)。
@@ -74,7 +74,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `/automode` —— 显示当前状态：开/关
 - `/automode on`
 - `/automode off`
-- `/automode config` —— 显示用户规则配置文件的路径(该文件仅限手工编辑,新会话生效)
+- `/automode config` 显示配置文件路径。修改在新会话生效。
 - `ctrl+shift+a` —— 静默切换主开关(footer 始终显示为唯一反馈；键位可经 `toggleShortcut` 重绑或禁用)
 - footer 恒显 `auto mode on`(绿色)/ `auto mode off`(黄色)
 
@@ -132,7 +132,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `builtinDenyFloor: false` 只关闭内置危险操作和路径规则，不影响自保护。
 - `classifierModel` 指定分类器模型，如 `"zai/glm-5.3-flash:low"`(支持思考后缀；缺省 = 会话模型且显式关思考)
 - `classifierModel: "typesafe/jev-latest"` 启用**原生 jev 分类器**——每次灰区裁决经 pi 内置分类器目录发一次结构化 `classify()` 调用(TypeSafe 直连,或 OpenRouter/OpenCode/Cloudflare/Vercel 上的 Jev);详见 [ADR-0005](docs/adr/0005-native-classifier-migration.md)
-- `audit: true` 把每次**灰区裁决**(发给分类器的完整转录、其原始响应、解析出的裁决)以 JSONL 记录到 `~/.pi/agent/verdicts/<sessionId>.jsonl`——按会话一分文件，保留最近 20 个。交互式 ask 还会记录你的应答(`userAnswer` ground truth，确认结束后落盘)，protected-path ask 也入审计(#62)；规则 allow/deny 仍不入。仅存本机且全保真(受保护路径明文可能出现——永不出本机；[ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) 边界注)；凭证明文在落盘前脱敏(`<redacted:类型#指纹>`，指纹具确定性、跨记录可追踪——`auditRedactSecrets: false` 可显式关闭；[ADR-0007](docs/adr/0007-audit-secret-redaction.md))；agent 对该目录读写双拒。开启时 `/automode` 会显示审计状态与路径
+- `audit: true` 把每次**灰区裁决**(发给分类器的完整转录、其原始响应、解析出的裁决)以 JSONL 记录到 `~/.pi/agent/verdicts/<sessionId>.jsonl`——按会话一分文件，保留最近 20 个。交互式 ask 还会记录你的应答(`userAnswer` ground truth，确认结束后落盘)，protected-path ask 也入审计(#62)；规则 allow/deny 仍不入。记录保存在本机；凭证明文在落盘前脱敏(`<redacted:类型#指纹>`，指纹具确定性、跨记录可追踪——`auditRedactSecrets: false` 可显式关闭；[ADR-0007](docs/adr/0007-audit-secret-redaction.md))；代理可读但不可写。记录可能包含私密路径和不可信文本，读取后可能传给模型。开启时 `/automode` 会显示审计状态与路径
 - `notifyAllows: true` 对每次 **classifier 放行**发通知(reason + action 行——如 jev 的概率分解)；默认 `false` 保持放行静默。机械放行(你自己的 allow 规则、protected-path 确认)永不通知；两开关同开时通知只出现一次
 - `classifierMaxTokens` 和 `classifierRetryMaxTokens` 分别限制聊天模型首次请求和重试的输出 token 数（默认 512 和 1024）。两层共用，原生分类器不受影响。
 - `classifierTimeoutMs` 和 `classifierFallbackTimeoutMs` 分别设置首层和后备分类器每次请求的超时时间（默认 25000 和 15000 毫秒）。重试时重新计时。
@@ -188,10 +188,10 @@ pi 0.99 可以在 QuickJS 沙箱(`codemode`)里运行模型写的 JavaScript 去
 
 ### 自保护(门禁守护自身——[ADR-0001](docs/adr/0001-self-protection-layer.md))
 
-门禁自身的文件——配置与扩展安装副本——**仅用户可改**：门禁之内的写入一律硬 deny(读放行)；你的编辑器修改不经门禁，同类先例是 sudoers 必须经 visudo。
+代理可直接用 `edit` 或 `write` 修改 `pi-verdict.json`。执行前显示请求并请你确认，无交互界面时拒绝。外部修改不会被还原。审计记录可用 `read`、`grep`、`find` 或 `ls` 查看，适用普通读取规则。涉及受保护文件的 shell 命令仍会被拦截。
 
 - `protectExtension` 默认为 `true`。仅在开发时将其设为 `false` 并重启，即可编辑扩展文件而不触发自动还原。配置和审计记录仍受保护。
-- **变更检测**作纵深兜底：受保护文件在 `session_start` 快照、每次裁决前复核——扩展副本被改 → 自动还原 + 本会话 fail-closed；配置被改 → 有 UI 时一次明确的双选确认(无 UI 时与扩展副本同样自动还原；差分处置的完整语义见 [ADR-0001](docs/adr/0001-self-protection-layer.md))
+- 只有扩展安装文件参与变更检测。发现变化时自动还原并阻止后续调用，直到重启。
 
 ---
 
@@ -218,9 +218,9 @@ pi 0.99 可以在 QuickJS 沙箱(`codemode`)里运行模型写的 JavaScript 去
 tool_call
   │
   ├─ 0. 自保护层（默认保护扩展文件）
-  │     ├─ write/edit/bash 触碰门禁自身文件 → deny;读放行
-  │     └─ 变更检测:每次裁决前复核 →
-  │         自动还原 + fail-closed,或一次保留/还原确认
+  │     ├─ 配置 edit/write → 确认，无交互界面时拒绝
+  │     ├─ 写入审计日志或通过 shell 访问受保护文件 → 拒绝
+  │     └─ 安装文件被修改 → 还原并阻止后续调用，直到重启
   │
   ├─ 1. 规则层(确定性,零延迟)
   │     ├─ 内置 deny floor:bash 危险正则 + 路径敏感度 S0–S5
@@ -278,7 +278,7 @@ tool_call
 - 自省意味着会话模型自身裁决 —— 若延迟/成本敏感，用 `--auto-mode-model` 指向轻量模型(开放问题见 issue tracker)
 - `denyPaths` 的 bash 提取是 token 级([ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md))：命令替换、base64 内嵌路径、外部脚本内容不产生命中信号——这些调用回落到分类器的存在性话术警戒。MCP 与自定义工具完全绕过提取器(其灰区裁决仍带话术)。路径归一化亦为基础档(ADR-0002)：经符号链接目录写入尚不存在的目标不重建真实形、不产生命中——该间接路径同样由话术警戒覆盖(祖先重建档只适用于自保护层与路径敏感度 floor，不适用 denyPaths)。诚实表述，与自保护子串正则同例：确定性层可被混淆——这正是命中交由**你**裁决而非静默决定的原因
 - `denyPaths` 的 bash token 不含空格：**声明路径本身含空格时**，bash 拼写无法被提取器识别——`cat "/path with space/x"` 被拆成两个 token 永不命中(文件类工具仍命中，其路径不经 token 化)。glob 覆盖基名末段(`denyPaths: ["/proj/personal"]` 时 `cat /proj/pers*`)同样漏过——基名自身从未字面出现。经 shell 发起的递归搜索在两种拼写下都漏过——不带路径参数(默认搜 cwd，如裸 `rg foo`)或带父目录参数(`rg foo <声明路径的父目录>`)：无参命令根本不产生 token，带参时 bash token 只做单向比较；同一形状经 `grep`/`find`/`ls` 工具发起则由双向子树比较覆盖。三个洞与上述替换/base64 一样回落到分类器的存在性话术
-- 自保护 bash 匹配是子串正则——可被混淆绕过；变更检测兜底覆盖会话内绕过，跨会话基线(启动时哈希比对与变更确认，含升级 UX)按 ADR-0001 为二期
+- shell 命令匹配无法识别所有写法。门禁不会检测或撤销外部配置修改。
 - dev checkout(从仓库而非 `<agentDir>/extensions/` 运行扩展)不受自保护——下一个正常会话加载的安装副本只在其自身会话的门禁内受保护
 
 **verdict 不是沙箱。** 它在 pi 进程内裁决工具调用；不能遏制恶意代码、不能防护被攻陷的进程、不守护手工 `!` shell 逃逸。需要隔离请用操作系统级沙箱。

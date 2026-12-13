@@ -9,6 +9,8 @@ date: 2025-08-27
 
 pi-verdict 的安全边界(规则层 + 分类器)由运行在 agent 进程内的扩展构成,而其配置文件 `config/pi-verdict.json` 与扩展安装副本都落在被守护的 agent 写权限之内。当前两者写入均为灰区 → 分类器判定:提示注入只需说服分类器放行一次写入,即可清空 `deny`、翻转 `builtinDenyFloor`,甚至改写门禁源码自身——下一会话门禁即空门或归攻击者所有。一个能被其守护对象关闭或改写的门禁,其「风险自担」声明本身不可信。
 
+> Amendment: config changes and audit reads. This supersedes the config and audit restrictions below. Require interactive approval before direct `edit` or `write` on the config file. Keep shell and unknown-tool restrictions. Never snapshot or restore config: independent sessions cannot distinguish legitimate changes from tampering, and an older session could undo an approved edit. This accepts that undetected external writes can affect future sessions. Only extension files retain rollback. Audit records follow ordinary file read rules so agents can diagnose decisions. Reading them may expose private paths, transcripts and untrusted model output to the agent and its provider. Writes stay blocked.
+
 ## 决策
 
 1. 引入**自保护层**(self-protection layer):不可经任何配置豁免的内置 deny 规则集;`builtinDenyFloor: false` 的语义收窄为只关闭危险正则与路径敏感度,**不能**关闭自保护层。

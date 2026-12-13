@@ -26,7 +26,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 裁决审计 (verdict audit records)
 
-灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`,保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。observe-only:append-only、永不回流裁决输入;全保真(受保护路径明文仅存本地,ADR-0002 边界注;凭证明文经**审计脱敏**处置);目录对 agent 读写双拒(记录含不可信原始输出);写失败 fail-soft 不影响裁决。ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
+灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`,保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。Audit data is not automatically used for decisions. File tools can read it under normal policy, including sensitive paths and untrusted text, but cannot write it. ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
 
 ### 审计脱敏
 
@@ -70,11 +70,11 @@ ADR-0009。注入分类器 prompt 的两类附加背景,均为**建议性证据,
 
 ### 自保护层 (self-protection layer)
 
-判定管线中默认开启的内置 deny 规则集（`protectExtension: false` 仅排除扩展副本）,保护对象是门禁自身的完整性(用户规则配置文件与扩展安装副本;0.12 及以前另含随包分发的 jev 适配器副本,该文件已随适配器退役消失)。与用户规则相对:后者可自由增删,前者连 `builtinDenyFloor: false` 也不能关闭。语义依据:门禁之内一切写入按定义均由 agent 发起,故受保护路径对工具调用恒 deny;用户在门禁之外(编辑器等)修改不受影响。_Avoid_: 黑名单(该词保留给用户规则的 deny 正则)。
+The self-protection layer requires approval for direct config edits, denies audit writes and protects installed code by default. File reads follow normal policy.
 
 ### 变更检测 (tamper detection)
 
-对受保护文件的完整性复核,作为规则层拦截可被绕过(命令混淆、MCP 旁路)时的纵深兜底。会话内:启动时快照,每次裁决前复核;不一致时差分处置——扩展副本被改或无 UI → 从快照**自动还原** + 本会话 fail-closed;仅配置文件被改且有 UI → **确认式**(保留 = 重建基线照常,还原 = 回滚 + fail-closed)。跨会话基线(持久哈希 + 启动比对确认)为二期。
+Only installed extension files participate in session snapshots and automatic restoration. Configuration is loaded per session and never restored.
 
 ### 灰区 (gray zone)
 

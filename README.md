@@ -12,7 +12,7 @@
 - Built-in danger rules and your own allow/deny rules settle the clear cases first, at zero latency
 - Everything else goes to a model classifier that sees the conversation context
 - Any uncertainty or failure fails closed; nothing ever runs silently
-- Self-protection: the gate guards itself against snooping and tampering
+- Config edits require your approval. Agents can inspect audit records without changing them.
 
 ## The problem
 
@@ -32,7 +32,7 @@ pi-verdict adds the missing gate: a model decides whether each call should run, 
 - **Judgments, not proofs** — a classifier `allow` is an informed opinion; the floor exists because that is all it is.
 - **Minimal trusted input** — no tool results in the transcript (#22), zero path plaintext to the classifier (ADR-0002).
 - **Canonical identity** — lexical + realpath dual-form matching; a workspace-*looking* path is not trusted as one (#20/#21).
-- **The gate guards itself** by default. Config and audit protection stay on.
+- **The gate guards itself** by default. Only installed extension files are automatically restored.
 - **A permission gate, not a sandbox** — stack OS isolation on top; this gate never replaces it.
 
 Full statement in [docs/security-principles.md](docs/security-principles.md).
@@ -74,7 +74,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `/automode` — show current status: on/off
 - `/automode on`
 - `/automode off`
-- `/automode config` — show the path of the user-rules config file (it stays hand-edit-only, a new session applies)
+- `/automode config` shows the config path. Changes apply to new sessions.
 - `ctrl+shift+a` — toggle the master switch silently (the always-on footer is the only feedback; rebind or disable via `toggleShortcut`)
 - footer always shows `auto mode on` (green) / `auto mode off` (yellow)
 
@@ -132,7 +132,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `builtinDenyFloor: false` disables the built-in danger/path floor, not self-protection.
 - `classifierModel` pins the classifier model, e.g. `"zai/glm-5.3-flash:low"` (thinking suffix supported; default: session model with thinking off)
 - `classifierModel: "typesafe/jev-latest"` opts into the **native jev classifier** — one structured `classify()` call per gray-zone verdict via pi's built-in classifier catalog (TypeSafe direct, or Jev on OpenRouter/OpenCode/Cloudflare/Vercel); see [ADR-0005](docs/adr/0005-native-classifier-migration.md)
-- `audit: true` records every **gray-zone adjudication** (the full transcript sent to the classifier, its raw response, the parsed verdict) as JSONL under `~/.pi/agent/verdicts/<sessionId>.jsonl` — one file per session, the 20 most recent kept. Interactive asks also record your answer (`userAnswer` ground truth, written after the confirm resolves), and protected-path asks are recorded too (#62); rule allow/deny stays unaudited. Local-only and full-fidelity (protected-path plaintext may appear — it never leaves your machine; [ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md) boundary note); secret-shaped text is redacted on append (`<redacted:type#fingerprint>`, deterministic so cross-record tracing survives — `auditRedactSecrets: false` opts out; [ADR-0007](docs/adr/0007-audit-secret-redaction.md)); the agent can neither read nor write the directory. `/automode` shows the audit state and path while on
+- `audit: true` records every **gray-zone adjudication** (the full transcript sent to the classifier, its raw response, the parsed verdict) as JSONL under `~/.pi/agent/verdicts/<sessionId>.jsonl` — one file per session, the 20 most recent kept. Interactive asks also record your answer (`userAnswer` ground truth, written after the confirm resolves), and protected-path asks are recorded too (#62); rule allow/deny stays unaudited. Stored locally; secret-shaped text is redacted on append (`<redacted:type#fingerprint>`, deterministic so cross-record tracing survives — `auditRedactSecrets: false` opts out; [ADR-0007](docs/adr/0007-audit-secret-redaction.md)); agents can read records but not write them. Records may contain private paths and untrusted text. Reading them can send that data to the model. `/automode` shows the audit state and path while on
 - `notifyAllows: true` notifies on every **classifier allow** (reason + action line — e.g. jev's probability breakdown); default `false` keeps passes silent. Mechanical passes (your own allow rules, protected-path confirms) never notify; with both switches on the notification appears once
 - `classifierMaxTokens` and `classifierRetryMaxTokens` set the output limits for the first chat attempt and its retry (defaults: 512 and 1024). Both layers use these limits. Native classifiers ignore them.
 - `classifierTimeoutMs` and `classifierFallbackTimeoutMs` set independent per-request timeouts for the first and fallback classifiers (defaults: 25000 and 15000 milliseconds). Each retry gets a fresh timeout.
@@ -188,10 +188,10 @@ pi 0.99 can run model-written JavaScript in a QuickJS sandbox (`codemode`) that 
 
 ### Self-protection (the gate guards itself — [ADR-0001](docs/adr/0001-self-protection-layer.md))
 
-The gate's own files — the config and the installed extension copy — are **user-editable only**: writes from inside the gate hard-deny (reads pass); your editor never passes through the gate, the sudoers/visudo precedent.
+Use normal `edit` or `write` on `pi-verdict.json`. Verdict shows the request and asks before execution. Without a UI the change is blocked. External edits are never reverted. Use `read`, `grep`, `find` or `ls` for audit records. Normal read rules apply. Shell commands naming protected files stay blocked.
 
 - `protectExtension` defaults to `true`. Set it to `false` and restart for local development only: the extension can then be edited without automatic restoration. Config and audit records remain protected.
-- **Tamper detection** as the backstop: watched files are snapshotted at `session_start` and re-verified before every verdict — a changed extension copy is auto-restored and the session goes fail-closed; a changed config gets one explicit keep/restore confirm when a UI is available (headless auto-restores, same as the extension copy; [ADR-0001](docs/adr/0001-self-protection-layer.md) for the differential-disposal rationale)
+- A change to watched extension files triggers restoration and blocks further calls until restart. Config files are never watched.
 
 ---
 
@@ -218,9 +218,9 @@ Honest framing: pi-automode and pi-verdict have **converged on the same architec
 tool_call
   │
   ├─ 0. Self-protection (extension files protected by default)
-  │     ├─ write/edit/bash touching the gate's own files → deny; reads pass
-  │     └─ tamper detection: re-verify before every verdict →
-  │         auto-restore + fail-closed, or one keep/restore confirm
+  │     ├─ config edit/write → ask; no UI → deny
+  │     ├─ audit writes and protected shell commands → deny
+  │     └─ installed extension changes → restore and block until restart
   │
   ├─ 1. Rule layer (deterministic, zero latency)
   │     ├─ built-in deny floor: bash danger regexes + path sensitivity S0–S5
@@ -278,7 +278,7 @@ Design decisions here are settled by measurement, and the lab notes ship with th
 - self-reflection means the session model adjudicates — point `--auto-mode-model` at a lighter model if verdict latency/cost matters (open question tracked in the issue tracker)
 - `denyPaths` bash extraction is token-level ([ADR-0002](docs/adr/0002-deny-paths-deterministic-ask.md)): command substitution, base64-embedded paths and external script contents produce no hit signal — those calls fall back to the classifier's existence-hint vigilance. MCP and custom tools bypass the extractor entirely (their gray-zone adjudication still carries the hint). Path normalization is base-tier only (ADR-0002): a nonexistent target written through a symlinked directory rebuilds no real form and produces no hit — that indirection falls to the hint vigilance too (the ancestor-rebuilding tier applies to the self-protection layer and the sensitivity floor, not denyPaths). Honest framing, same as the self-protection substring precedent: the deterministic layer is obfuscatable, which is exactly why a hit routes to *you* rather than silently deciding
 - `denyPaths` bash tokens contain no spaces: a *declared* path containing spaces cannot be spelled in a bash command in a way the extractor sees — `cat "/path with space/x"` splits into two tokens and never hits (file tools still hit, their path is not tokenized). A glob covering the final segment of a base (`cat /proj/pers*` against `denyPaths: ["/proj/personal"]`) also misses — the base's own name never appears literally. A recursive search issued from a shell misses in both spellings — no path argument (defaults to the cwd, e.g. a bare `rg foo`) or a parent-directory argument (`rg foo <parent-of-a-declared-path>`): an argument-less command contributes no token at all and bash tokens otherwise compare one-directionally, while the file tools' bidirectional subtree compare covers the same shapes issued through `grep`/`find`/`ls`. All three holes fall back to the classifier's existence hint, alongside substitution/base64 above
-- self-protection bash matching is substring regex — obfuscatable; the tamper-detection backstop catches within-session bypasses, but a cross-session baseline (hash + change confirmation at startup, incl. upgrade UX) is phase 2 per [ADR-0001](docs/adr/0001-self-protection-layer.md)
+- Shell matching is best effort. Out-of-band config changes are not detected or reversed.
 - dev checkouts (running the extension from a repo, not `<agentDir>/extensions/`) are not self-protected — the installed copy the *next* normal session loads is only covered by its own sessions' gate
 
 **verdict is not a sandbox.** It runs inside the pi process and adjudicates tool calls; it does not contain malicious code, protect against a compromised process, or guard manual `!` shell escapes. For isolation, use an OS-level sandbox.

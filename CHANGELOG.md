@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ### Changed
 
+- Ask before agent config edits, block them without a UI, and stop restoring config snapshots across sessions. Allow file tools to inspect audit records while keeping writes blocked.
 - Include workflow intents in native classifier instructions and audit their presence.
 - Allow trusted developers to opt out of extension file protection with `protectExtension: false` at startup. Config and audit paths remain protected.
 

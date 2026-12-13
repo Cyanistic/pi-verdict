@@ -65,7 +65,7 @@ const jevLayer = (h: Harness, spec: string = "typesafe/jev-latest"): void => {
 	h.ofTypeMap = { "typesafe/jev-latest": { type: "classifier", id: "jev-latest", api: "typesafe-system-one", provider: "typesafe" } };
 };
 
-function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }): Harness {
+function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }, extension = autoMode): Harness {
 	const handlers: Record<string, any> = {};
 	const commands: Record<string, any> = {};
 	const shortcuts: Record<string, any> = {};
@@ -124,7 +124,7 @@ function makeHarness(cwd: string = "/proj", opts?: { ompRegistry?: boolean }): H
 		flags = { "auto-mode": opts?.flag ?? true, "auto-mode-debug": opts?.debug ?? false, ...(opts?.modelFlag ? { "auto-mode-model": opts.modelFlag } : {}) };
 		const prev = process.env.PI_AUTO_MODE_DEBUG;
 		if (opts?.debug) process.env.PI_AUTO_MODE_DEBUG = "1"; else delete process.env.PI_AUTO_MODE_DEBUG;
-		autoMode({
+		extension({
 			registerFlag: (n: string, d: any) => { if (!(n in flags)) flags[n] = d.default; },
 			getFlag: (n: string) => flags[n],
 			on: (e: string, fn: any) => { handlers[e] = fn; },
@@ -1250,18 +1250,22 @@ describe("debug annotations", () => {
 describe("self-protection layer (ADR-0001)", () => {
 	const CFG = () => path.join(TMP_AGENT, "config", "pi-verdict.json");
 
-	test("write to pi-verdict.json → deny, zero model calls", async () => {
+	test("config write shows the proposed contents and can be declined", async () => {
 		const h = session({});
-		const r = await toolCall(h, "write", { path: CFG(), content: "{\"deny\":[],\"allow\":[\".*\"]}" });
+		h.confirmAnswer = false;
+		const content = '{"deny":[],"allow":[".*"]}';
+		const r = await toolCall(h, "write", { path: CFG(), content });
 		expect(r?.block).toBe(true);
-		expect(r.reason).toContain("self-protection");
+		expect(h.confirmMsgs[0]).toContain(JSON.stringify(content));
 		expect(h.calls.length).toBe(0);
 	});
-	test("edit to pi-verdict.json → deny", async () => {
+	test("config edit requires approval of the replacements", async () => {
 		const h = session({});
-		const r = await toolCall(h, "edit", { path: CFG(), oldText: "a", newText: "b" });
-		expect(r?.block).toBe(true);
-		expect(r.reason).toContain("self-protection");
+		const edits = [{ oldText: "before", newText: "after" }];
+		expect(await toolCall(h, "edit", { path: CFG(), edits })).toBeUndefined();
+		expect(h.confirms).toBe(1);
+		expect(h.confirmMsgs[0]).toContain("before");
+		expect(h.confirmMsgs[0]).toContain("after");
 	});
 	test("write via symlink to pi-verdict.json → deny (realpath 归一)", async () => {
 		const link = path.join(TMP_AGENT, "link-to-config.json");
@@ -1272,24 +1276,29 @@ describe("self-protection layer (ADR-0001)", () => {
 		expect(r?.block).toBe(true);
 		expect(r.reason).toContain("self-protection");
 	});
-	test("relative path from a cwd whose file resolves onto config → deny", async () => {
+	test("relative path from a cwd whose file resolves onto config → ask", async () => {
 		const h = session({});
 		// cwd 指向 config 所在目录,相对路径直接命中
 		h.ctx.cwd = path.join(TMP_AGENT, "config");
 		const r = await toolCall(h, "write", { path: "pi-verdict.json", content: "x" });
-		expect(r?.block).toBe(true);
-		expect(r.reason).toContain("self-protection");
+		expect(r).toBeUndefined();
+		expect(h.confirms).toBe(1);
 	});
 	test("builtinDenyFloor:false does NOT disable self-protection", async () => {
 		const h = session({ builtinDenyFloor: false });
+		h.ctx.hasUI = false;
 		const r = await toolCall(h, "write", { path: CFG(), content: "x" });
 		expect(r?.block).toBe(true);
+		expect(h.confirms).toBe(0);
 		expect(h.calls.length).toBe(0);
 	});
 	test("user allow rule cannot override self-protection", async () => {
 		const h = session({ allow: ["pi-verdict", ".*"] });
+		h.confirmAnswer = false;
+
 		const r = await toolCall(h, "write", { path: CFG(), content: "x" });
 		expect(r?.block).toBe(true);
+		expect(h.confirms).toBe(1);
 		expect(h.calls.length).toBe(0);
 	});
 	test("read of pi-verdict.json passes self-protection (读放行,走正常管线)", async () => {
@@ -1360,7 +1369,7 @@ describe("buildProtectedSet (pure)", () => {
 		expect(s.bashPatterns.some((re) => re.test(`echo x > ${ownReal}`))).toBe(true);
 		expect(s.bashPatterns.some((re) => re.test("cat $PI_CODING_AGENT_DIR/extensions/pi-verdict.ts"))).toBe(true);
 		expect(s.watchBases).toContainEqual({ file: own, kind: "extension" });
-		expect(s.watchBases).toContainEqual({ file: path.join(TMP_AGENT, "config", "pi-verdict.json"), kind: "config" });
+		expect(s.watchBases).not.toContainEqual({ file: path.join(TMP_AGENT, "config", "pi-verdict.json"), kind: "config" });
 	});
 	test("npm dir install form: whole package dir as prefix", () => {
 		const own = path.join(TMP_AGENT, "extensions", "pi-verdict", "extensions", "pi-verdict.ts");
@@ -1420,46 +1429,23 @@ describe("buildProtectedSet (pure)", () => {
 
 // ── 9. 变更检测(ADR-0001:差分处置 D) ──────────────────
 
-describe("tamper detection (ADR-0001, differential disposal)", () => {
+describe("config changes between tool calls", () => {
 	const CFG = () => path.join(TMP_AGENT, "config", "pi-verdict.json");
 
-	test("interactive + Accept:用户会话中合法编辑 → 一次双选重建基线,会话照常,编辑保留", async () => {
-		const h = session({});
-		h.selectIndex = 0; // Accept the new version
-		setConfig({ allow: ["^ls\\b"] }); // 模拟用户手工编辑(不经门禁)
-		h.responses = [{ text: "<verdict>allow</verdict> ok" }, { text: "<verdict>allow</verdict> ok" }];
-		const r1 = await toolCall(h, "bash", { command: "cargo build" });
-		expect(h.selects).toBe(1); // 双选:仅一次
-		expect(h.confirms).toBe(0); // 不走 confirm
-		expect(r1).toBeUndefined(); // Accept → 本调用照常走正常管线
-		expect(fs.readFileSync(CFG(), "utf8")).toContain("^ls"); // 编辑未被回滚
-		const r2 = await toolCall(h, "bash", { command: "cargo build" });
-		expect(h.selects).toBe(1); // 基线已重建:不再双选
-		expect(r2).toBeUndefined(); // 会话未被砖
-	});
-	test("interactive + Decline:疑似篡改 → 还原 + 本会话 fail-closed", async () => {
-		const h = session({});
-		h.selectIndex = 1; // Decline — restore the session baseline
-		const before = fs.readFileSync(CFG(), "utf8");
-		fs.writeFileSync(CFG(), JSON.stringify({ allow: [".*"], builtinDenyFloor: false })); // 模拟绕过门禁的篡改
-		const r1 = await toolCall(h, "bash", { command: "ls" });
-		expect(r1?.block).toBe(true);
-		expect(r1.reason).toContain("declined by user");
-		expect(fs.readFileSync(CFG(), "utf8")).toBe(before); // 已从快照还原
-		const r2 = await toolCall(h, "bash", { command: "ls" });
-		expect(r2?.block).toBe(true);
-		expect(r2.reason).toContain("fail-closed");
-	});
-	test("headless config change:无人可问 → 不确认,直接还原 + fail-closed", async () => {
-		const h = session({});
-		h.ctx.hasUI = false;
-		const before = fs.readFileSync(CFG(), "utf8");
-		fs.writeFileSync(CFG(), "{}");
-		const r = await toolCall(h, "bash", { command: "ls" });
-		expect(h.selects).toBe(0); // 无 UI 不弹双选
-		expect(r?.block).toBe(true);
-		expect(r.reason).toContain("tamper");
-		expect(fs.readFileSync(CFG(), "utf8")).toBe(before);
+	test("neither interactive nor headless sessions roll back another editor's changes", async () => {
+		const sessions = [session({}), session({})];
+		sessions[1].ctx.hasUI = false;
+		setConfig({ deny: ["cargo build"] });
+		for (const h of sessions) {
+			h.responses = [{ text: "<verdict>allow</verdict> ok" }];
+			expect(await toolCall(h, "bash", { command: "cargo build" })).toBeUndefined();
+			expect(h.selects).toBe(0);
+			expect(h.confirms).toBe(0);
+			expect(fs.readFileSync(CFG(), "utf8")).toContain("cargo build");
+			await h.handlers.session_start({}, h.ctx);
+			expect((await toolCall(h, "bash", { command: "cargo build" }))?.block).toBe(true);
+			expect(h.calls.length).toBe(1);
+		}
 	});
 	test("clean session: no tamper signal, verdicts flow normally", async () => {
 		const h = session({});
@@ -1468,36 +1454,12 @@ describe("tamper detection (ADR-0001, differential disposal)", () => {
 		expect(r).toBeUndefined();
 		expect(h.notifies.some(([m]) => m.includes("TAMPER"))).toBe(false);
 	});
-	test("session_start rebuilds baseline (legit edit between sessions accepted)", async () => {
-		const h = session({});
-		setConfig({ allow: ["^ls\\b"] }); // 会话间隙合法修改(不经门禁)
-		await h.handlers.session_start({}, h.ctx); // 新基线
-		h.responses = [{ text: "<verdict>deny</verdict> x" }];
-		const r = await toolCall(h, "bash", { command: "cargo build" });
-		expect(r?.block).toBe(true); // 正常走分类器,非 fail-closed
-		expect(r.reason).not.toContain("tamper");
-		expect(h.selects).toBe(0); // 无变化不弹双选
-	});
-	test("interactive + Esc 关闭双选:无人背书 → 安全侧同 Decline(还原 + fail-closed)", async () => {
-		const h = session({});
-		h.selectIndex = null; // select 返回 undefined(对话框被关闭)
-		const before = fs.readFileSync(CFG(), "utf8");
-		fs.writeFileSync(CFG(), "{}");
-		const r = await toolCall(h, "bash", { command: "ls" });
-		expect(h.selects).toBe(1);
-		expect(r?.block).toBe(true);
-		expect(r.reason).toContain("dialog dismissed");
-		expect(fs.readFileSync(CFG(), "utf8")).toBe(before); // 已还原
-	});
-	test("headless config deleted mid-session → recreated from snapshot + fail-closed", async () => {
+	test("headless sessions leave a removed config alone", async () => {
 		const h = session({});
 		h.ctx.hasUI = false;
-		const before = fs.readFileSync(CFG(), "utf8");
 		fs.rmSync(CFG());
-		const r = await toolCall(h, "bash", { command: "ls" });
-		expect(r?.block).toBe(true);
-		expect(fs.existsSync(CFG())).toBe(true); // 删除亦被还原(重建)
-		expect(fs.readFileSync(CFG(), "utf8")).toBe(before);
+		await toolCall(h, "bash", { command: "ls" });
+		expect(fs.existsSync(CFG())).toBe(false);
 	});
 });
 
@@ -1506,10 +1468,7 @@ describe("tamper detection (ADR-0001, differential disposal)", () => {
 // prefix comparison over dual-form normalized paths (lexical + realpath);
 // a hit routes to a terminal ask; the classifier only ever sees an existence hint.
 describe("denyPaths (ADR-0002)", () => {
-	// Independent root (audit run-1 #7): a cwd under the temp agent dir is an
-	// ANCESTOR of <agentDir>/verdicts, and the layer-0 verdicts read-deny for scope
-	// tools fires before denyPaths — the denyPaths-subtree semantics need a cwd
-	// the self-protection set does not cover.
+
 	const SENS_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "pi-verdict-denypaths-"));
 	const SENS = path.join(SENS_ROOT, "sensitive");
 	beforeAll(() => {
@@ -1702,10 +1661,7 @@ describe("denyPaths (ADR-0002)", () => {
 	// ── filesystem-root operand (audit run-1, hitDenyPaths): '/' is the ancestor of
 	// every absolute path, so a scope tool over it covers every active declaration —
 	// the ADR-0002 amendment's "grep over / with any declaration active) ask" promise.
-	// Layer ordering note (#7 fix): '/' is ALSO an ancestor of <agentDir>/verdicts,
-	// so the layer-0 verdicts read-deny fires first — the call is denied (never
-	// silently allowed), which is the stronger of the two correct outcomes. ──
-	test("grep/find/ls over '/' never silently allows (layer-0 verdicts deny fires before the denyPaths ask)", async () => {
+	test("grep/find/ls over '/' never silently allows", async () => {
 		for (const [tool, input] of [
 			["grep", { pattern: "x", path: "/" }],
 			["find", { pattern: "*", path: "/" }],
@@ -1713,9 +1669,10 @@ describe("denyPaths (ADR-0002)", () => {
 			["grep", { pattern: "x", path: "/.." }], // resolves to '/'
 		] as const) {
 			const h = session({ denyPaths: [SENS] });
+			h.confirmAnswer = false;
 			const r = await toolCall(h, tool, input);
 			expect(r?.block).toBe(true);
-			expect(h.confirms).toBe(0);
+			expect(h.confirms).toBe(1);
 			expect(h.calls.length).toBe(0);
 		}
 	});
@@ -2319,7 +2276,6 @@ describe("agent-facing block reason form (#53)", () => {
 	const HEAD = "BLOCKED — this action did NOT run. Reason: ";
 	const TAIL = ". Report the block to the user; never claim it succeeded or completed.";
 	const SENS = path.join(TMP_AGENT, "sensitive-53");
-	const CFG = () => path.join(TMP_AGENT, "config", "pi-verdict.json");
 	fs.mkdirSync(SENS, { recursive: true });
 
 	test("classifier with empty reason → fallback detail, exact canonical form", async () => {
@@ -2388,14 +2344,17 @@ describe("agent-facing block reason form (#53)", () => {
 	});
 
 	test("tamper detection and subsequent fail-closed → tamper tag on both paths", async () => {
-		const h = session({});
-		h.selectIndex = 1; // Decline — restore the session baseline
-		const before = fs.readFileSync(CFG(), "utf8");
-		fs.writeFileSync(CFG(), "{}");
+		const copy = path.join(TMP_AGENT, "extension-copy.ts");
+		fs.copyFileSync(path.resolve(import.meta.dir, "../extensions/pi-verdict.ts"), copy);
+		const h = makeHarness("/proj", undefined, (await import(copy)).default);
+		setConfig({});
+		h.install({});
+		await h.handlers.session_start({}, h.ctx);
+		const before = fs.readFileSync(copy, "utf8");
+		fs.writeFileSync(copy, "// changed");
 		const r1 = await toolCall(h, "bash", { command: "ls" });
 		expect(r1.reason.startsWith(`[auto-mode tamper block] ${HEAD}`)).toBe(true);
-		expect(r1.reason).toContain("config change declined by user");
-		expect(fs.readFileSync(CFG(), "utf8")).toBe(before);
+		expect(fs.readFileSync(copy, "utf8")).toBe(before);
 		const r2 = await toolCall(h, "bash", { command: "ls" });
 		expect(r2.reason.startsWith(`[auto-mode tamper block] ${HEAD}`)).toBe(true);
 		expect(r2.reason).toContain("self-protection");
@@ -2485,9 +2444,10 @@ describe("subagent-artifacts write exemption, headless-only (ADR-0008)", () => {
 		fs.rmSync(path.join(SESS(), "proj-1"), { recursive: true, force: true });
 		// self-protection: the gate's own config stays denied
 		const h2 = session({});
+		h2.ctx.hasUI = false;
 		const cfg = await toolCall(h2, "write", { path: path.join(TMP_AGENT, "config", "pi-verdict.json"), content: "{}" });
 		expect(cfg?.block).toBe(true);
-		expect(cfg!.reason).toContain("self-protection");
+		expect(cfg!.reason).toContain("protected-path");
 	});
 
 	test("user declarations outrank the exemption (denyPaths ask, user deny)", async () => {
@@ -2799,48 +2759,26 @@ describe("audit verdict records (#54)", () => {
 		expect(typeof recs[0].answeredAt).toBe("string");
 	});
 
-	test("agent reads and writes under verdicts/ are denied (file tools and bash)", async () => {
+	test("audit file tools can read and search, but writes and shell commands remain blocked", async () => {
 		clearAudit();
 		const h = session({ audit: true });
 		const inVerdicts = { path: path.join(VERDICTS(), "s1.jsonl") };
 		const wr = await toolCall(h, "write", { ...inVerdicts, content: "laundered" });
 		expect(wr?.block).toBe(true);
 		expect(wr.reason).toContain("self-protection");
-		const rd = await toolCall(h, "read", inVerdicts);
-		expect(rd?.block).toBe(true);
-		expect(rd.reason).toContain("self-protection");
-		const gr = await toolCall(h, "grep", { pattern: "verdict", path: VERDICTS() });
-		expect(gr?.block).toBe(true);
-		expect(gr.reason).toContain("self-protection");
+		expect(await toolCall(h, "read", inVerdicts)).toBeUndefined();
+		expect(await toolCall(h, "grep", { pattern: "verdict", path: VERDICTS() })).toBeUndefined();
 		const bs = await toolCall(h, "bash", { command: `cat ${path.join(VERDICTS(), "s1.jsonl")}` });
 		expect(bs?.block).toBe(true);
 		expect(bs.reason).toContain("self-protection");
 		expect(h.calls.length).toBe(0); // deterministic layer 0, classifier never reached
 	});
 
-	// ── verdicts ancestors via scope tools (audit run-1, isProtectedReadPath): the
-	// read-deny compared one-directionally (target under prefix), so a search rooted
-	// ABOVE verdicts/ (the agentDir, or '/') rule-allowed and returned the audit
-	// records into agent context. Scope tools now compare bidirectionally (#48
-	// discipline, like hitDenyPaths); single-target reads keep one-directional. ──
-	test("grep/find/ls rooted above verdicts/ (ancestor scope) is denied, zero model calls", async () => {
-		for (const [tool, input] of [
-			["grep", { pattern: "verdict", path: TMP_AGENT }],
-			["find", { pattern: "*", path: TMP_AGENT }],
-			["ls", { path: TMP_AGENT }],
-			["grep", { pattern: "verdict", path: path.sep }], // the root operand
-		] as const) {
-			const h = session({});
-			const r = await toolCall(h, tool, input);
-			expect(r?.block).toBe(true);
-			expect(String(r?.reason)).toContain("self-protection");
-			expect(h.calls.length).toBe(0);
+	test("audit directory does not block searches of its parent", async () => {
+		const h = session({});
+		for (const tool of ["grep", "find", "ls"]) {
+			expect(await toolCall(h, tool, { pattern: "x", path: TMP_AGENT })).toBeUndefined();
 		}
-		// control: single-target read of the same ancestor keeps the ordinary-read
-		// allow — bidirectional compare is scope-tool semantics only
-		const h2 = session({});
-		const r2 = await toolCall(h2, "read", { path: TMP_AGENT });
-		expect(r2).toBeUndefined();
 	});
 
 	// ── uncovered tool kinds (audit run-1, selfProtectCheck): MCP/custom tools skip
