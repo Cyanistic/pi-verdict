@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ### Added
 
+- Add a two-minute approval countdown. Navigation stops the timer. Expiry blocks only the pending action and is recorded separately from a user rejection. Set `approvalTimeoutMs` to `0` to disable the timer.
 - Set independent per-attempt timeouts with `classifierTimeoutMs` and `classifierFallbackTimeoutMs`.
 - Configure chat classifier output limits with `classifierMaxTokens` and `classifierRetryMaxTokens`.
 

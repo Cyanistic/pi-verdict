@@ -355,6 +355,7 @@ interface UserRules {
 	classifierModel: string | null;
 	classifierMaxTokens?: number;
 	classifierRetryMaxTokens?: number;
+	approvalTimeoutMs?: number;
 	classifierTimeoutMs?: number;
 	classifierFallbackTimeoutMs?: number;
 	/** 主开关 toggle 快捷键键位(#15);null = 禁用;缺省 DEFAULT_TOGGLE_SHORTCUT */
@@ -397,6 +398,7 @@ interface UserRules {
 
 const DEFAULT_CLASSIFIER_MAX_TOKENS = 512;
 const DEFAULT_CLASSIFIER_RETRY_MAX_TOKENS = 1024;
+const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
 const DEFAULT_CLASSIFIER_TIMEOUT_MS = 25_000;
 const DEFAULT_FALLBACK_TIMEOUT_MS = 15_000;
 const MAX_TIMER_MS = 2_147_483_647; // Larger delays overflow Node's signed 32-bit timers.
@@ -471,6 +473,7 @@ const USER_CONFIG_TEMPLATE = `${JSON.stringify({
 	classifierModel: null,
 	classifierMaxTokens: DEFAULT_CLASSIFIER_MAX_TOKENS,
 	classifierRetryMaxTokens: DEFAULT_CLASSIFIER_RETRY_MAX_TOKENS,
+	approvalTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS,
 	classifierTimeoutMs: DEFAULT_CLASSIFIER_TIMEOUT_MS,
 	classifierFallbackTimeoutMs: DEFAULT_FALLBACK_TIMEOUT_MS,
 	toggleShortcut: DEFAULT_TOGGLE_SHORTCUT,
@@ -509,7 +512,7 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 			} catch { /* 只读环境静默跳过 */ }
 			return { rules: EMPTY_RULES, skipped: [], shortcutWarning: null };
 		}
-		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; protectExtension?: unknown; classifierModel?: unknown; classifierMaxTokens?: unknown; classifierRetryMaxTokens?: unknown; classifierTimeoutMs?: unknown; classifierFallbackTimeoutMs?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
+		let raw: { allow?: unknown; deny?: unknown; denyPaths?: unknown; ignoreTools?: unknown; builtinDenyFloor?: unknown; protectExtension?: unknown; classifierModel?: unknown; classifierMaxTokens?: unknown; classifierRetryMaxTokens?: unknown; approvalTimeoutMs?: unknown; classifierTimeoutMs?: unknown; classifierFallbackTimeoutMs?: unknown; toggleShortcut?: unknown; audit?: unknown; notifyAllows?: unknown; classifierFallbackModel?: unknown; classifierFallbackConfidence?: unknown; classifierMinConfidence?: unknown; classifierFallbackMode?: unknown; codemodeNestedCalls?: unknown; auditRedactSecrets?: unknown; allowIntents?: unknown; denyIntents?: unknown; classifierContextFiles?: unknown };
 		try {
 			raw = JSON.parse(fs.readFileSync(p, "utf8")) as typeof raw;
 		} catch (err) {
@@ -549,14 +552,15 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 		const shortcut = resolveToggleShortcut(raw.toggleShortcut);
 		// #63/#67: confidence-floor keys — invalid values skip into the one-shot warning channel
 		if (raw.classifierFallbackConfidence !== undefined) skipped.push("classifierFallbackConfidence: renamed to classifierMinConfidence (0.11.0) — key ignored");
-		const positiveLimit = (
-			key: "classifierMaxTokens" | "classifierRetryMaxTokens" | "classifierTimeoutMs" | "classifierFallbackTimeoutMs",
+		const integerLimit = (
+			key: "approvalTimeoutMs" | "classifierMaxTokens" | "classifierRetryMaxTokens" | "classifierTimeoutMs" | "classifierFallbackTimeoutMs",
 			max = Number.MAX_SAFE_INTEGER,
+			min = 1,
 		): number | undefined => {
 			const value = raw[key];
 			if (value === undefined) return undefined;
-			if (typeof value === "number" && Number.isInteger(value) && value > 0 && value <= max) return value;
-			skipped.push(`${key}: expected an integer between 1 and ${max}`);
+			if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
+			skipped.push(`${key}: expected an integer between ${min} and ${max}`);
 			return undefined;
 		};
 		const minConfRaw = raw.classifierMinConfidence;
@@ -602,10 +606,11 @@ function loadUserRules(): { rules: UserRules; skipped: string[]; shortcutWarning
 				ignoreTools,
 				builtinDenyFloor: raw.builtinDenyFloor !== false,
 				protectExtension: raw.protectExtension !== false,
-				classifierMaxTokens: positiveLimit("classifierMaxTokens"),
-				classifierRetryMaxTokens: positiveLimit("classifierRetryMaxTokens"),
-				classifierTimeoutMs: positiveLimit("classifierTimeoutMs", MAX_TIMER_MS),
-				classifierFallbackTimeoutMs: positiveLimit("classifierFallbackTimeoutMs", MAX_TIMER_MS),
+				approvalTimeoutMs: integerLimit("approvalTimeoutMs", MAX_TIMER_MS, 0),
+				classifierMaxTokens: integerLimit("classifierMaxTokens"),
+				classifierRetryMaxTokens: integerLimit("classifierRetryMaxTokens"),
+				classifierTimeoutMs: integerLimit("classifierTimeoutMs", MAX_TIMER_MS),
+				classifierFallbackTimeoutMs: integerLimit("classifierFallbackTimeoutMs", MAX_TIMER_MS),
 				classifierModel: typeof raw.classifierModel === "string" && raw.classifierModel.trim() ? raw.classifierModel.trim() : null,
 				toggleShortcut: shortcut.key,
 				audit: raw.audit === true,
@@ -2129,6 +2134,8 @@ export interface AuditRecord {
 	userAnswer?: "allowed" | "declined";
 	/** #62: ISO timestamp of the confirm resolution; `ts` stays adjudication time. */
 	answeredAt?: string;
+	/** A timeout is not a human answer. */
+	timedOutAt?: string;
 	/** #90: the call's id — `<parent id>/<n>` for nested calls (codemode scripts).
  *  Direct-call records carry it too; pre-0.14 corpora simply lack the field. */
 	toolCallId?: string;
@@ -2631,6 +2638,45 @@ function blockedReason(tag: string, detail: string): string {
 	return `[auto-mode ${tag} block] BLOCKED — this action did NOT run. Reason: ${clean || "(no further reason given)"}. Report the block to the user; never claim it succeeded or completed.`;
 }
 
+type Approval = "allowed" | "declined" | "timed-out";
+
+/** Pi's built-in dialog timeout returns the same false as No and cannot pause.
+ * Drive dismissal through its AbortSignal so navigation keeps the selection. */
+async function requestApproval(ctx: ExtensionContext, title: string, message: string, timeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS): Promise<Approval> {
+	const { ui } = ctx;
+	if (timeoutMs === 0) return (await ui.confirm(title, message)) ? "allowed" : "declined";
+
+	const expiry = new AbortController();
+	const deadline = Date.now() + timeoutMs;
+	const status = "verdict-approval";
+	const tick = () => ui.setStatus(status, `Auto-deny in ${Math.max(0, Math.ceil((deadline - Date.now()) / 1000))}s`);
+	const timer = setTimeout(() => expiry.abort(), timeoutMs);
+	const countdown = setInterval(tick, 1000);
+	const stop = () => {
+		clearTimeout(timer);
+		clearInterval(countdown);
+	};
+	let unsubscribe: (() => void) | undefined;
+	try {
+		tick();
+		if (ctx.mode === "tui") {
+			unsubscribe = ui.onTerminalInput((data) => {
+				if (!/^(?:\x1b(?:O|\[)(?:1;1(?::[12])?)?[AB]|[jk])$/.test(data)) return;
+				stop();
+				ui.setStatus(status, "Auto-deny paused");
+			});
+		}
+		const hint = unsubscribe ? " Use ↑/↓ to stop the timer." : "";
+		const ok = await ui.confirm(title, `${message}\n\nNo answer in ${Math.ceil(timeoutMs / 1000)}s blocks this action only.${hint}`, { signal: expiry.signal });
+		if (expiry.signal.aborted) return "timed-out";
+		return ok ? "allowed" : "declined";
+	} finally {
+		stop();
+		unsubscribe?.();
+		ui.setStatus(status, undefined);
+	}
+}
+
 /** Optional dependency injection for tests (#35): fake the compat fallback loader. */
 export interface AutoModeDeps {
 	compatLoader?: CompatLoader;
@@ -2661,7 +2707,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 	 *  wording. Byte-identical with the pre-refactor wording; protected-path
 	 *  notifications never carry path plaintext or the action line
 	 *  (ADR-0002 story 11:通知与 block reason 回流 agent context)。 */
-	async function presentVerdict(v: Verdict, action: string, ctx: ExtensionContext): Promise<{ block: true; reason: string } | undefined> {
+	async function presentVerdict(v: Verdict, action: string, ctx: ExtensionContext): Promise<{ block: true; reason: string; timedOut?: true } | undefined> {
 		if (v.verdict === "allow") {
 			// #60 (CONTEXT.md 通知): classifier allows surface via notifyAllows OR
 			// debug — exactly one notification either way; mechanical passes
@@ -2693,18 +2739,22 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			ctx.ui.notify(`🛡️ Auto Mode blocked: ${v.reason}\n  ${action}`, "warning");
 			return { block: true, reason: blockedReason("classifier", v.reason) };
 		}
-		// ask → 人工确认;非交互已在管线内降级,能走到这里的必有 UI
-		if (v.source === "protected-path") {
-			const ok = await ctx.ui.confirm("🛡️ Auto Mode: protected path", `${action}\n\n${v.reason}\n\nProtected path: ${v.detail ?? "(see pi-verdict.json)"}\n\nAllow this access?`);
-			if (ok) {
-				// debug notify 不带 action 行:同上,通知不得携带受保护路径明文
-				if (debug) ctx.ui.notify("🛡️ allow (protected-path confirm)", "info");
-				return undefined;
-			}
-			return { block: true, reason: blockedReason("user-declined", "user declined protected-path access") };
+		const protectedPath = v.source === "protected-path";
+		const answer = await requestApproval(ctx,
+			protectedPath ? "🛡️ Auto Mode: protected path" : "🛡️ Auto Mode confirmation",
+			protectedPath
+				? `${action}\n\n${v.reason}\n\nProtected path: ${v.detail ?? "(see pi-verdict.json)"}\n\nAllow this access?`
+				: `${action}\n\nClassifier opinion: ${v.reason}\n\nAllow execution?`,
+			state.userRules.approvalTimeoutMs);
+		if (answer === "timed-out") {
+			return { block: true, timedOut: true, reason: blockedReason("approval-timeout",
+				"Approval timed out. Continue other authorized work. Do not retry this action or bypass the restriction") };
 		}
-		const ok = await ctx.ui.confirm("🛡️ Auto Mode confirmation", `${action}\n\nClassifier opinion: ${v.reason}\n\nAllow execution?`);
-		return ok ? undefined : { block: true, reason: blockedReason("user-declined", "user declined") };
+		if (answer === "declined") {
+			return { block: true, reason: blockedReason("user-declined", protectedPath ? "user declined protected-path access" : "user declined") };
+		}
+		if (protectedPath && debug) ctx.ui.notify("🛡️ allow (protected-path confirm)", "info");
+		return undefined;
 	}
 
 	function refreshStatus(ctx: ExtensionContext) {
@@ -3015,7 +3065,7 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 		// #62: an interactive ask's record is finalized here — exactly one append after the
 		// confirm, carrying the user's answer; a presentVerdict throw still lands the record
 		// (without the answer) and the error propagates unchanged. `undefined` = allowed.
-		let presented: { block: true; reason: string } | undefined;
+		let presented: Awaited<ReturnType<typeof presentVerdict>>;
 		try {
 			// Unlike the truncated action line, show all requested replacements or file contents.
 			const preview = verdict.source === "protected-path" && verdict.detail === state.prot.configPath
@@ -3027,11 +3077,14 @@ export default function autoMode(pi: ExtensionAPI, deps: AutoModeDeps = {}) {
 			throw err;
 		}
 		if (verdict.pendingAudit) {
-			state.audit?.append({ ...verdict.pendingAudit, userAnswer: presented === undefined ? "allowed" : "declined", answeredAt: new Date().toISOString() });
+			const now = new Date().toISOString();
+			state.audit?.append(presented?.timedOut
+				? { ...verdict.pendingAudit, timedOutAt: now }
+				: { ...verdict.pendingAudit, userAnswer: presented === undefined ? "allowed" : "declined", answeredAt: now });
 			verdict.pendingAudit = undefined;
 			const lateWarning = state.audit?.drainWarning();
 			if (lateWarning) ctx.ui.notify(`pi-verdict: ${lateWarning}`, "warning");
 		}
-		return presented;
+		return presented && { block: presented.block, reason: presented.reason };
 	});
 }
