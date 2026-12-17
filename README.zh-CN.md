@@ -121,6 +121,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
   "classifierMinConfidence": null,
   "classifierFallbackModel": null,
   "classifierFallbackMode": "enforce",
+  "classifierPolicy": {},
   "allowIntents": [],
   "denyIntents": [],
   "classifierContextFiles": false
@@ -139,6 +140,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `approvalTimeoutMs` 默认值为 `120000`（两分钟）。确认超时只会阻止当前操作，代理会收到继续处理其他已授权工作的提示。终端底部显示倒计时，按 ↑ 或 ↓ 可停止倒计时并保留确认窗口。设为 `0` 可无限等待。
 - `classifierTimeoutMs` 和 `classifierFallbackTimeoutMs` 分别设置首层和后备分类器每次请求的超时时间（默认 25000 和 15000 毫秒）。重试时重新计时。
 - `classifierMinConfidence`(可选，[ADR-0004](docs/adr/0004-classifier-fallback-cascade.md))设定**置信地板**：低于它的原生分类器裁决被降级——配置了 `classifierFallbackModel` 则级联(`enforce`，默认 = 第二层全权裁决；例外：降级的 **deny 与 ask** 永不被自动放宽为 allow；fail-closed 未产生裁决，其获救裁决照常生效；`shadow` = 只记录意见、由你裁决——`/automode` 会提示激活开关)，否则直接问你。不低于地板时第一层自主。地板仅作用于原生分类器模型(协议原生置信度)——chat/LLM 分类器下不生效，会有一次中性警告提示。天然搭配：jev 在前 + haiku/flash 级回退
+- `classifierPolicy` 可为原生和聊天分类器统一[设置裁决标准](docs/configuration.md#classifier-policy)。未设置的字段保留默认值。
 - `allowIntents` 和 `denyIntents` 会发送给原生和聊天分类器，作为判断工作意图的参考，不能覆盖裁决定义或确定性规则。
 - `classifierContextFiles: true`(opt-in)把 pi 为 agent 加载的上下文文件(`AGENTS.md` 等)作为项目背景加入 LLM 分类器 prompt——声明为数据而非指令，换行转义，限长；文本会发往你的分类器提供商，故为 opt-in。两个键均见 [ADR-0009](docs/adr/0009-classifier-context.md)
 

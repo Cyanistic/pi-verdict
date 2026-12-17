@@ -60,6 +60,25 @@ Use `edit` or `write` directly on the config file. The gate shows the proposed i
 
 Built-in (keyless) behaviors worth knowing about, both statements about the gate's relationship to pi's own surfaces rather than user policy: **headless subagent-artifacts writes pass** ([ADR-0008](adr/0008-agentdir-sessions-write-exemption.md)) — a no-UI session's `write`/`edit` under `<agentDir>/sessions/**/subagent-artifacts/` (where pi's subagent tooling writes its working artifacts) returns a deterministic allow; interactive sessions keep normal adjudication (the gate never waives an ask a human could perform), your `deny` rules and denyPaths declarations still outrank it, reads and bash are untouched, and a symlink resolving outside earns no exemption. **verdicts reads are denied** (#54, see `audit` above) — records contain untrusted raw model output.
 
+## Classifier policy
+
+`classifierPolicy` defaults to `{}`. It changes how both native and chat classifiers judge a call that reaches them. For example, to replace just the question criterion:
+
+```json
+{
+  "classifierPolicy": {
+    "ask": "Ask when the action commits the user to a consequence they haven't agreed to, or when the evidence leaves a material question about the agent's authority."
+  }
+}
+```
+
+- `instructions` adds guidance to the fixed instructions. With guidance set, chat classifiers also name the decision left to the user when asking.
+- `allow`, `ask` and `deny` each **replace** the corresponding built-in description. Replacing a description can remove model safeguards. Use `allowIntents` and `denyIntents` instead for routine workflow preferences.
+- Use strings of 1–1000 characters each after whitespace is collapsed. Missing fields inherit their defaults. Invalid fields and unknown keys trigger a startup warning; valid siblings still apply. Remove the object to restore defaults.
+- Both providers receive this text. Keep secrets out. Policy cannot change deterministic rules, the response protocol or the confidence and fallback settings.
+
+Start a new session after editing. `/automode` lists active override names. Audit `context.digest` and `fallback.context.digest` fingerprint each layer's effective instructions and background, excluding the transcript. They are not comparable to the older context-only hashes.
+
 ## Recipes: trimming predictable asks with `allow`
 
 The audit's ground truth ([research](../research/verdicts-ask-friction-audit-2026-10.md)): across 10 production sessions, 71 asked calls drew **70 approvals and 1 decline** — and the one decline was a denyPaths rule, not the classifier. Model-layer asks that repeat a stable shape are friction, not protection; the two shapes below (release workflow, read-only CI inspection) accounted for roughly two thirds of all asks. Since the built-in layer deliberately ships no allowlist, these are *your* declarations to make — adopt selectively, and keep `audit` on so corpus data keeps flowing:

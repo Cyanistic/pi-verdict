@@ -121,6 +121,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
   "classifierMinConfidence": null,
   "classifierFallbackModel": null,
   "classifierFallbackMode": "enforce",
+  "classifierPolicy": {},
   "allowIntents": [],
   "denyIntents": [],
   "classifierContextFiles": false
@@ -139,6 +140,7 @@ pi-verdict 0.13+ requires **pi ≥ 0.99** and runs on pi only (native classifier
 - `approvalTimeoutMs` defaults to `120000` (two minutes). Each unanswered approval blocks only that action and tells the agent to continue other authorized work. In the terminal, the footer counts down. Press ↑ or ↓ to stop the timer and keep the prompt open. Set `0` to wait indefinitely.
 - `classifierTimeoutMs` and `classifierFallbackTimeoutMs` set independent per-request timeouts for the first and fallback classifiers (defaults: 25000 and 15000 milliseconds). Each retry gets a fresh timeout.
 - `classifierMinConfidence` (optional, [ADR-0004](docs/adr/0004-classifier-fallback-cascade.md)) sets the **confidence floor**: a native-classifier verdict below it is demoted — cascaded to `classifierFallbackModel` if set (`enforce`, the default = the second layer adjudicates; a demoted **deny or ask** can never be auto-relaxed to an allow; a fail-closed layer emitted no verdict, so its rescue stands; `shadow` = records its opinion only and you are asked — `/automode` hints the activation switch), otherwise asked of you directly. At/above the floor the first layer is autonomous. The floor applies to native classifier models only (protocol-native confidence) — with a chat/LLM classifier it is inert, and a one-time warning says so. A natural pairing: jev first + a haiku/flash-class fallback
+- `classifierPolicy` lets you [customize the decision criteria](docs/configuration.md#classifier-policy) for both native and chat classifiers. Omit any field to keep its default.
 - `allowIntents` and `denyIntents` tell native and chat classifiers about your workflow. Both providers receive this text. It informs judgment without overriding verdict definitions or rules. See the [recipes](docs/configuration.md#the-semantic-alternative-allowintents).
 - `classifierContextFiles: true` (opt-in) adds the context files pi loaded for the agent (`AGENTS.md` and the like) to LLM classifier prompts as project background — framed as data, not instructions, line-escaped, size-capped; the text goes to your classifier provider, hence opt-in. Both keys: [ADR-0009](docs/adr/0009-classifier-context.md)
 

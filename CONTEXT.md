@@ -26,7 +26,7 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 
 ### 裁决审计 (verdict audit records)
 
-灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`,保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。Audit data is not automatically used for decisions. File tools can read it under normal policy, including sensitive paths and untrusted text, but cannot write it. ADR-0009 起 LLM(chat)路径的记录带 `context` 标记(`intents`/`contextFiles`/注入文本 `digest`,回退层在 `fallback.context`)——记录「这次调用被给予了什么」,供**分类器上下文**的有效性分段评估;原生路径与规则、受保护路径记录无此字段。
+灰区裁决的 opt-in JSONL 决策记录(#54)。`pi-verdict.json` 的 `"audit": true` 开启;每条记录自包含(时间戳/会话 id/cwd/模型/工具与输入/action 行/思考级别/完整转录/原始响应/解析裁决/来源/降级标记),按会话落 `<agentDir>/verdicts/<sessionId>.jsonl`,保留最近 20 个。#62 起审计面扩至 protected-path ask——其用户应答是对 denyPaths 声明质量的反馈;#71 起 enforce 获救的 fail-closed 行顶层 verdict 落生效裁决(source 仍为 fail-closed),其余行顶层语义不变——且交互式 ask 记录 ground truth(`userAnswer`/`answeredAt` 于确认应答后落盘,`ts` 仍为裁决时间;确认中途会话中断丢该条,已接受的代价);规则层 allow/deny 仍不入审计。Audit data is not automatically used for decisions. File tools can read it under normal policy, including sensitive paths and untrusted text, but cannot write it. Both native and chat audit records carry a `context` mark (`fallback.context` for the second layer). Its `digest` identifies the policy and background sent to that layer. Deterministic decisions do not use classifier context.
 
 ### 审计脱敏
 
@@ -59,6 +59,10 @@ Auto Mode 门禁的启用状态:会话内存态,默认开启。有三个操作�
 ### 存在性话术 (existence hint)
 
 注入分类器 system prompt 的固定背景句:告知用户配置了受保护路径,擦边行为(拷贝到临时目录再读、打包、间接引用)应从紧裁决。是 denyPaths 泄漏面为零承诺的推论:分类器知道"有",不知道"是什么"。
+
+### Classifier policy
+
+The user's decision criteria for actions that reach a model. Both classifiers use the same policy. Workflow intents describe the user's work; they do not replace policy. Deterministic rules run first.
 
 ### 分类器上下文 (classifier context)
 
