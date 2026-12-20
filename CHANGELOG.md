@@ -15,8 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 - Set independent per-attempt timeouts with `classifierTimeoutMs` and `classifierFallbackTimeoutMs`.
 - Configure chat classifier output limits with `classifierMaxTokens` and `classifierRetryMaxTokens`.
 
+### Fixed
+
+- Stop presenting pending tool calls as history. The classifier no longer sees a first call as its own retry.
+
 ### Changed
 
+- In enforce mode, a fallback allow resolves a low-confidence ask, including for subagents. Overriding a deny still requires confirmation.
+- Ask about concrete risks rather than routine implementation choices by default.
 - Ask before agent config edits, block them without a UI, and stop restoring config snapshots across sessions. Allow file tools to inspect audit records while keeping writes blocked.
 - Include workflow intents in native classifier instructions and audit their presence.
 - Allow trusted developers to opt out of extension file protection with `protectExtension: false` at startup. Config and audit paths remain protected.

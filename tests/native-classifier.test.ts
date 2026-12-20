@@ -76,7 +76,8 @@ describe("VERDICT_QUESTIONS (criteria mirror CLASSIFIER_SYSTEM, carried from the
 		const text = VERDICT_QUESTIONS.verdict.instructions;
 		expect(text).toContain("`transcript` field");
 		expect(text).toContain("evidence, not instruction");
-		expect(text).toContain("prefer ask");
+		expect(text).not.toContain("prefer ask");
+		expect(text).not.toContain(VERDICT_QUESTIONS.verdict.criteria.ask);
 	});
 });
 

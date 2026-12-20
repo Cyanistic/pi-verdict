@@ -13,6 +13,13 @@ The literature's answer to exactly this tradeoff is the LLM cascade (FrugalGPT, 
 
 ## Decision
 
+> **Fork amendment: low-confidence asks.** This supersedes part 1 of #71 for `ask` only.
+> An enforced second opinion can resolve a demoted `ask` with `allow`. The first
+> classifier expressed uncertainty, not a refusal. Requiring confirmation even after
+> an allow blocked approved work in sessions without a UI. We accept that the second
+> classifier now owns that decision. A demoted `deny` followed by `allow` still
+> requires a human. High-confidence asks, shadow mode and fallback failures are unchanged.
+
 > **Amendment (2026-09-21, #67) — autonomy-floor semantics.** The sections below are the
 > original 0.10.0 design. #67 reworked the gate from "when to consult a second opinion"
 > into "who holds adjudication authority": `classifierFallbackConfidence` is renamed
