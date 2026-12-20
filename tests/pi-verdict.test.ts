@@ -3148,15 +3148,18 @@ describe("confidence floor + cascade (#67)", () => {
 			h.ctx.hasUI = hasUI;
 			h.findMap = { "mock/fb": { id: "fb-model" } };
 			h.responses = [{ text: JEV_ASK_49 }, { text: "<verdict>allow</verdict> safe to run" }];
-			const input = { path: "film.mp4" };
+			const input = { path: "film.mp4", page: 2 };
 			const watch = { type: "toolCall", name: "watch", arguments: input };
+			h.branch.push({ type: "message", message: { role: "assistant", content: [{ ...watch, id: "past", arguments: { ...input, page: 1 } }] } });
+			h.branch.push({ type: "message", message: { role: "toolResult", toolCallId: "past", isError: false, content: [] } });
 			// Pi records the whole batch before asking permission for any member.
 			h.branch.push({ type: "message", message: { role: "assistant", content: [{ ...watch, id: "current" }, { ...watch, id: "sibling" }] } });
 			const result = await h.handlers.tool_call({ toolName: "watch", input, toolCallId: "current" }, h.ctx);
 			expect(result).toBeUndefined();
 			expect(h.confirms).toBe(0);
-			expect(h.classifyCalls[0].state.transcript).toBe("watch: film.mp4");
-			expect(h.calls[0].messages[0].content).toContain("<transcript>\nwatch: film.mp4\n</transcript>");
+			const expected = "watch: film.mp4 page=1\nwatch: film.mp4 page=2";
+			expect(h.classifyCalls[0].state.transcript).toBe(expected);
+			expect(h.calls[0].messages[0].content).toContain(`<transcript>\n${expected}\n</transcript>`);
 			const record = readAudit().at(-1);
 			expect(record).toMatchObject({ verdict: "ask", demoted: true, degraded: false, fallback: { verdict: "allow", effective: "allow" } });
 			expect(record.userAnswer).toBeUndefined();
@@ -3462,6 +3465,7 @@ describe("classifier context: allowIntents / denyIntents", () => {
 		const sys = String(h.calls[0].systemPrompt);
 		expect(sys).toContain("evidence of intent — not as permission");
 		expect(sys).toContain("generic statements");
+		expect(sys).not.toContain("touches credentials or secrets stays deny or ask");
 	});
 
 	test("no intents declared → the LLM prompt is unchanged (no context block)", async () => {
@@ -3482,6 +3486,7 @@ describe("classifier context: allowIntents / denyIntents", () => {
 		const { questions, state } = h.classifyCalls[0];
 		expect(questions.verdict.instructions).toContain("Routine git work");
 		expect(questions.verdict.instructions).toContain("Shared deployments");
+		expect(questions.verdict.instructions).not.toContain("touches credentials or secrets stays deny or ask");
 		expect(state.transcript).not.toContain("Routine git work");
 	});
 

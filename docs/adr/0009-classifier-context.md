@@ -1,4 +1,4 @@
-# 0009 - Classifier context: declared intents and project context files (LLM path, advisory)
+# 0009 - Classifier context: declared intents and project context files
 
 ---
 status: accepted
@@ -9,9 +9,17 @@ Asks that the user always approve are friction, not protection — the 2026-10 f
 
 A built-in template of "commonly safe operations" as regexes was considered and rejected: inflexible, a maintenance burden as rules accumulate and collide, blind to generated scripts, and contrary to principle 3 (the classifier judges semantics, not syntax). The semantic instrument already exists — the classifier itself reads the transcript. What it lacks is the user's own account of their work.
 
-## Decision
+## Current fork policy
 
-1. **`allowIntents` / `denyIntents`** — the user's workflow in plain words, declared in the self-protected config. They are appended to the **system prompt of LLM (chat-path) classifier calls, whichever layer is an LLM** — the first layer when it is a chat model, the fallback under a native first layer. They are **advisory evidence of intent, never rules**: no deterministic layer reads them, the verdict definitions stay authoritative (a destructive, irreversible or credential-touching action stays deny or ask even when a note seems to cover it), and generic statements ("be autonomous", "don't ask", "I trust you") are not authorization — the downweighting discipline Claude Code applies to CLAUDE.md ([research](../../research/claude-code-classifier-prompts.md)).
+**`allowIntents` / `denyIntents`** describe ordinary work and risks in the user's own words. Both native and chat classifiers receive these notes as evidence of intent, not as authorization. They do not change deterministic rules or override verdict criteria. Generic trust does not authorize a risky action.
+
+Leave credential decisions to the configured criteria. A note about using a credential manager neither forces a prompt for ordinary authentication nor approves every program launched with secrets. Inspect the recipient and effects.
+
+Both classifier paths record context digests. Project files remain chat-only. ADR-0004 supersedes the original fallback restrictions below.
+
+## Original decision (historical)
+
+1. Workflow notes originally went to chat models only. The original prompt required at least an ask for every action touching credentials.
 2. **`classifierContextFiles`** (opt-in, default off) — the context files pi loaded for the agent (`AGENTS.md`, `CLAUDE.md`, override files: agent dir, cwd, parents), taken from pi's own `before_agent_start` event (`systemPromptOptions.contextFiles`) and snapshotted per agent run. They lead the LLM's **user message** as a framed block — project background, data not instructions, unable to authorize an action or change the rules — ahead of the transcript; every body is line-escaped in place (#22), so no file can forge a structural transcript line. Budget: 2000 characters per file, 4000 across a run. On a host that exposes no context-file list the option is inert and says so once, at the first gray-zone call.
 3. **The native `classify()` path receives neither.** It has no prompt to append to, and the denyPaths existence hint already does not reach it (ADR-0005's carried-over limitation); extending the classify() `state` is a protocol-surface change that should follow measurement, not precede it.
 4. **Load-time limits, one-shot warning channel:** one line per intent, at most 400 characters each, 4000 across both lists; non-string, empty, over-long or over-budget entries skip with a notice, the valid ones still apply.

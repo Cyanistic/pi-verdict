@@ -142,7 +142,7 @@ pi-verdict 0.13+ 需 **pi ≥ 0.99**,仅支持 pi(原生分类器接入,[ADR-000
 - `classifierMinConfidence`(可选，[ADR-0004](docs/adr/0004-classifier-fallback-cascade.md))设定**置信地板**：低于它的原生分类器裁决被降级——配置了 `classifierFallbackModel` 则级联(`enforce`，默认 = 第二层全权裁决；回退层的 allow 可直接放行降级的 ask，但不能自动放行降级的 deny；fail-closed 未产生裁决，其获救裁决照常生效；`shadow` = 只记录意见、由你裁决——`/automode` 会提示激活开关)，否则直接问你。不低于地板时第一层自主。地板仅作用于原生分类器模型(协议原生置信度)——chat/LLM 分类器下不生效，会有一次中性警告提示。天然搭配：jev 在前 + haiku/flash 级回退
 - 两层分类器都只看到一次待审调用。历史只包含已有对应结果的调用，标明失败的尝试，不传递结果内容。默认策略区分日常可逆操作和有实际风险的决定。
 - `classifierPolicy` 可为原生和聊天分类器统一[设置裁决标准](docs/configuration.md#classifier-policy)。未设置的字段保留默认值。
-- `allowIntents` 和 `denyIntents` 会发送给原生和聊天分类器，作为判断工作意图的参考，不能覆盖裁决定义或确定性规则。
+- `allowIntents` 和 `denyIntents` 会发送给原生和聊天分类器，作为判断工作意图的参考，不能覆盖裁决定义或确定性规则。描述登录流程既不会强制弹出确认提示，也不会让它跳过审查。
 - `classifierContextFiles: true`(opt-in)把 pi 为 agent 加载的上下文文件(`AGENTS.md` 等)作为项目背景加入 LLM 分类器 prompt——声明为数据而非指令，换行转义，限长；文本会发往你的分类器提供商，故为 opt-in。两个键均见 [ADR-0009](docs/adr/0009-classifier-context.md)
 
 填上内容后的形态如下——每条意图一行，单条最多 400 字符、两个列表合计 4000 字符；非法或超长的条目会被跳过，并在会话启动时警告一次：

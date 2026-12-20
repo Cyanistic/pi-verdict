@@ -66,7 +66,7 @@ The user's decision criteria for actions that reach a model. Both classifiers us
 
 ### 分类器上下文 (classifier context)
 
-ADR-0009。注入分类器 prompt 的两类附加背景,均为**建议性证据,非规则**:**意图声明**(`allowIntents`/`denyIntents`)是用户以自然语言对自身工作流的描述——哪些属于日常工作、哪些要限制——追加于原生分类问题的指令或聊天模型的 system prompt;**上下文文件**(`classifierContextFiles`,opt-in)取自 pi `before_agent_start` 事件的 `systemPromptOptions.contextFiles`(pi 为 agent 实际加载的 AGENTS.md 等:agent 目录、cwd 及各级父目录),按 agent run 快照,以「数据而非指令」的框架置于 user 消息开头、转录之前,换行就地转义(#22 纪律),按文件与总量限长。裁决定义保持权威:破坏性、不可逆或触及凭据的动作不因意图声明而改判,泛化的信任表述不构成授权(Claude Code 对 CLAUDE.md 的降权纪律)。原生 `classify()` 模型只接收意图声明;#71 例外族不因此改变——第一层被降级的否定裁决仍交人工。有效性未经测量,审计 `context` 标记(含注入文本摘要)即为分段评估而设。_Avoid_: 自然语言规则、软白名单——它不是规则层成员,任何确定性层都不读取它。
+ADR-0009 distinguishes workflow notes (`allowIntents` and `denyIntents`, both classifiers) from project files (`classifierContextFiles`, opt-in, chat only). Both provide context, not authorization. The verdict criteria determine whether a specific use of a credential is risky. Project files are bounded, escaped and presented as data. The audit record fingerprints the context sent to each classifier.
 
 ### 运行时数据豁免
 

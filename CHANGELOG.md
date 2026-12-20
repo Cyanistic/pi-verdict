@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/lang/zh-CN/
 
 ### Fixed
 
+- Let the configured verdict criteria decide whether credential use warrants intervention. Workflow notes no longer force every authenticated call to ask or deny.
+- Include numeric page and range arguments in path summaries so the classifiers can distinguish a continuation from a retry.
 - Stop presenting pending tool calls as history. The classifier no longer sees a first call as its own retry.
 
 ### Changed
